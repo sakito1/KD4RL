@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="WebServers">
+    <option name="servers">
+      <webServer id="57a0fa30-54f1-4247-a9a7-305f5d5bd84c" name="KD4RL">
+        <fileTransfer accessType="SFTP" host="10.134.11.4" port="22" sshConfigId="fedc6210-06f4-450c-b65c-953e4cc5c2bf" sshConfig="root@10.134.11.4:22 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+      <webServer id="90afd654-e955-4f2a-8730-a1a1aace4d5f" name="KD4RL_Remote">
+        <fileTransfer accessType="SFTP" host="10.134.11.216" port="10020" sshConfigId="11a3976a-98cb-4a6a-87db-025b7f41118f" sshConfig="root@10.134.11.216:10020 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+      <webServer id="3ce016b5-864d-41bb-8b3d-ef27b05d7cc9" name="3090-KD4RL">
+        <fileTransfer accessType="SFTP" host="10.134.10.34" port="22" sshConfigId="b5f27906-d905-4c27-ae8a-ff377ca98d7b" sshConfig="root@10.134.10.34:22 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" keepAliveTimeout="0" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+      <webServer id="6e427936-e3d6-451a-ae62-be2b582d931b" name="3090-跳板机">
+        <fileTransfer accessType="SFTP" host="10.134.11.216" port="22222" sshConfigId="d2d5253f-f6b5-409b-b179-4db43e5494c8" sshConfig="root@10.134.11.216:22222 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+    </option>
+  </component>
+</project>

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="PublishConfigData" autoUpload="Always" serverName="3090-KD4RL" remoteFilesAllowedToDisappearOnAutoupload="false" showEqualInSync="true" showDifferentInSync="false" showNewOnTargetInSync="false">
+    <serverData>
+      <paths name="3090-KD4RL">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/home/tongwenxuan/KD4RL" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+      <paths name="3090-跳板机">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/home/tongwenxuan/KD4RL" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+      <paths name="KD4RL">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/home/tongwenxuan/KD4RL" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+      <paths name="KD4RL_Remote">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/home/tongwenxuan/KD4RL" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+      <paths name="root@10.134.10.34:22 password">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/home/tongwenxuan/KD4RL" local="$PROJECT_DIR$" />
+          </mappings>
+        </serverdata>
+      </paths>
+    </serverData>
+    <option name="myAutoUpload" value="ALWAYS" />
+  </component>
+</project>
