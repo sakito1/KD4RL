@@ -17,9 +17,7 @@ class HierAgent:
         self.model_params = config.model_dict[extractor_type]['model_param']
         self.outer_bull_actor_params = self.model_params['outer_bull_actor']
         self.outer_bear_actor_params = self.model_params['outer_bear_actor']
-
         self.inner_actor_params = self.model_params['inner_actor']
-        self.inner_critic_params = self.model_params['inner_critic']
 
         self.num_features = len(config.dataset['features_name']) + len(config.dataset['temporals_name'])
         self.action_dim = action_dim
@@ -28,7 +26,6 @@ class HierAgent:
         self.outer_bull_actor_params['in_features'] = self.num_features
         self.outer_bear_actor_params['in_features'] = self.num_features
         self.inner_actor_params['in_features'] = self.num_features
-        self.inner_critic_params['in_features'] = self.num_features
 
         # --- Outer SAC Components ---
         self.bull_outer_log_alpha = torch.tensor(np.log(1.0), requires_grad=True, device=self.device)
@@ -46,40 +43,27 @@ class HierAgent:
         self.bull_outer_replay_buffer = ReplayBuffer_outer(capacity=config.outer_CAPACITY, device=self.device)
         self.bear_outer_replay_buffer = ReplayBuffer_outer(capacity=config.outer_CAPACITY, device=self.device)
 
-        # --- Inner SAC Components ---
-        self.bull_inner_log_alpha = torch.tensor(np.log(1.0), requires_grad=True, device=self.device)
+        # ----- Inner 部分：策略梯度 + entropy（无 critic） -----
+        self.bull_inner_log_alpha = torch.tensor(
+            np.log(1.0), dtype=torch.float32, device=self.device, requires_grad=True
+        )
+        self.bear_inner_log_alpha = torch.tensor(
+            np.log(1.0), dtype=torch.float32, device=self.device, requires_grad=True
+        )
         self.bull_inner_alpha_optim = optim.Adam([self.bull_inner_log_alpha], lr=config.lr_alpha)
-        self.bear_inner_log_alpha = torch.tensor(np.log(1.0), requires_grad=True, device=self.device)
         self.bear_inner_alpha_optim = optim.Adam([self.bear_inner_log_alpha], lr=config.lr_alpha)
+
         self.bull_inner_target_entropy = -torch.tensor(self.inner_action_dim, dtype=torch.float32, device=self.device)
         self.bear_inner_target_entropy = -torch.tensor(self.inner_action_dim, dtype=torch.float32, device=self.device)
 
-        self.bull_inner_actor = self._build_inner_actor().to(self.device)
-        self.bear_inner_actor = self._build_inner_actor().to(self.device)
+        self.bull_inner_actor = InnerActor(**self.inner_actor_params).to(self.device)
+        self.bear_inner_actor = InnerActor(**self.inner_actor_params).to(self.device)
         self.bull_inner_actor_optim = optim.Adam(self.bull_inner_actor.parameters(), lr=config.lr_actor)
         self.bear_inner_actor_optim = optim.Adam(self.bear_inner_actor.parameters(), lr=config.lr_actor)
-
-        self.bull_inner_critic1 = self._build_inner_critic().to(self.device)
-        self.bear_inner_critic1 = self._build_inner_critic().to(self.device)
-        self.bull_inner_critic2 = self._build_inner_critic().to(self.device)
-        self.bear_inner_critic2 = self._build_inner_critic().to(self.device)
-        self.bull_inner_critic1_target = self._build_inner_critic().to(self.device)
-        self.bull_inner_critic2_target = self._build_inner_critic().to(self.device)
-        self._hard_update(self.bull_inner_critic1_target, self.bull_inner_critic1)
-        self._hard_update(self.bull_inner_critic2_target, self.bull_inner_critic2)
-        self.bear_inner_critic1_target = self._build_inner_critic().to(self.device)
-        self.bear_inner_critic2_target = self._build_inner_critic().to(self.device)
-        self._hard_update(self.bear_inner_critic1_target, self.bear_inner_critic1)
-        self._hard_update(self.bear_inner_critic2_target, self.bear_inner_critic2)
-
-        self.bull_inner_actor_optim = optim.Adam(self.bull_inner_actor.parameters(), lr=config.lr_actor)
-        self.bear_inner_actor_optim = optim.Adam(self.bear_inner_actor.parameters(), lr=config.lr_actor)
-        self.bull_inner_critic_optim = optim.Adam(list(self.bull_inner_critic1.parameters()) + list(self.bull_inner_critic2.parameters()), lr=config.lr_critic)
-        self.bear_inner_critic_optim = optim.Adam(list(self.bear_inner_critic1.parameters()) + list(self.bear_inner_critic2.parameters()), lr=config.lr_critic)
 
         self.bull_inner_replay_buffer = ReplayBuffer_inner(capacity=config.inner_CAPACITY, device=self.device)
         self.bear_inner_replay_buffer = ReplayBuffer_inner(capacity=config.inner_CAPACITY, device=self.device)
-        
+
         # --- Common Parameters ---
         self.gamma = config.gamma
         self.tau = config.tau
@@ -122,8 +106,8 @@ class HierAgent:
     def _build_inner_actor(self):
         return InnerActor(**self.inner_actor_params)
 
-    def _build_inner_critic(self):
-        return inner_Critic(**self.inner_critic_params)
+    # def _build_inner_critic(self):
+    #     return inner_Critic(**self.inner_critic_params)
 
     def select_bull_outer_action(self, outer_state, stocks_score, deterministic=False):
         with torch.no_grad():
@@ -165,11 +149,11 @@ class HierAgent:
     def store_bear_outer_transition(self, outer_state, outer_action, outer_prices, step, stocks_score, next_outer_state, done):
         self.bear_outer_replay_buffer.store(outer_state, outer_action, outer_prices, step, stocks_score, next_outer_state, done)
 
-    def store_bull_inner_transition(self, inner_state, outer_action, prev_weight, action, reward, next_inner_state,next_outer_actions, done):
-        self.bull_inner_replay_buffer.store(inner_state, outer_action, prev_weight, action, reward, next_inner_state,next_outer_actions, done)
+    def store_bull_inner_transition(self, inner_state, outer_action, prev_weight, future_ratio):
+        self.bull_inner_replay_buffer.store(inner_state, outer_action, prev_weight, future_ratio)
 
-    def store_bear_inner_transition(self, inner_state, outer_action, prev_weight, action, reward, next_inner_state, next_outer_actions,done):
-        self.bear_inner_replay_buffer.store(inner_state, outer_action, prev_weight, action, reward, next_inner_state,next_outer_actions, done)
+    def store_bear_inner_transition(self, inner_state, outer_action, prev_weight, future_ratio):
+        self.bear_inner_replay_buffer.store(inner_state, outer_action, prev_weight, future_ratio)
 
     def generate_sharp(self, actions, outer_prices, steps):
         trading_days_per_year = 252
@@ -225,6 +209,7 @@ class HierAgent:
 
         total_actor_loss = 0
         total_alpha_loss = 0
+        total_sharp = 0
         # 梯度累积循环
         for step in range(self.acc_steps):
             # 提取当前小batch
@@ -238,13 +223,14 @@ class HierAgent:
 
             # --- Actor and Alpha Update ---
             pred_outer_actions, log_probs = self.bull_outer_actor(states_batch, stocks_scores_batch)
-            sharpe_return = self.generate_sharp(pred_outer_actions, outer_prices_batch, steps_batch) * 1e4
-            actor_loss = ((self.bull_outer_alpha * log_probs) + sharpe_return).mean()
+            sharpe_return = self.generate_sharp(pred_outer_actions, outer_prices_batch, steps_batch)
+
+            actor_loss = ((self.bull_outer_alpha * log_probs) + sharpe_return * 1e4).mean()
             alpha_loss = -(self.bull_outer_alpha * (log_probs + self.bull_outer_target_entropy).detach()).mean(dim=0)
 
             total_actor_loss += actor_loss
             total_alpha_loss += alpha_loss
-
+            total_sharp += sharpe_return.detach().item()
         # 累积梯度
         total_actor_loss = (total_actor_loss / self.acc_steps)
         total_alpha_loss = (total_alpha_loss / self.acc_steps)
@@ -254,6 +240,9 @@ class HierAgent:
         # 统一更新优化器
         self.bull_outer_actor_optim.step()
         self.bull_outer_alpha_optim.step()
+        total_sharp = -total_sharp / self.acc_steps
+
+        return total_sharp
 
     def bear_outer_update(self):
         if len(self.bear_outer_replay_buffer) < self.outer_batch_size:
@@ -276,6 +265,7 @@ class HierAgent:
 
         total_actor_loss = 0
         total_alpha_loss = 0
+        total_sharp = 0
         # 梯度累积循环
         for step in range(self.acc_steps):
             # 提取当前小batch
@@ -288,225 +278,210 @@ class HierAgent:
 
             # --- Actor and Alpha Update ---
             pred_outer_actions, log_probs = self.bear_outer_actor(states_batch,stocks_scores_batch)
-            sharpe_return = self.generate_sharp(pred_outer_actions, outer_prices_batch, steps_batch) * 1e4
-            actor_loss = ((self.bear_outer_alpha * log_probs) + sharpe_return).mean()
+            sharpe_return = self.generate_sharp(pred_outer_actions, outer_prices_batch, steps_batch)
+
+            actor_loss = ((self.bear_outer_alpha * log_probs) + sharpe_return * 1e4).mean()
             alpha_loss = -(self.bear_outer_alpha * (log_probs + self.bear_outer_target_entropy).detach()).mean(dim=0)
 
             total_actor_loss += actor_loss
             total_alpha_loss += alpha_loss
+            total_sharp += sharpe_return.detach().mean().item()
 
         # 累积梯度
         total_actor_loss = (total_actor_loss / self.acc_steps)
         total_alpha_loss = (total_alpha_loss / self.acc_steps)
+
         total_actor_loss.backward()
         total_alpha_loss.backward()
 
+        total_sharp = -total_sharp / self.acc_steps
         # 统一更新优化器
         self.bear_outer_actor_optim.step()
         self.bear_outer_alpha_optim.step()
 
-    def bull_inner_update(self):
-        if len(self.bull_inner_replay_buffer) < self.inner_batch_size:
+        return total_sharp
+
+
+    # --------- Inner 更新：仿照 outer 结构，用 reward 做 PG ---------
+    def _inner_update_one_side(self,
+                               buffer,
+                               actor,
+                               actor_optim,
+                               log_alpha,
+                               alpha_optim,
+                               target_entropy):
+        if len(buffer) < self.inner_batch_size:
             return
 
-        # 采样大batch
-        inner_states, outer_actions, prev_weights, actions, rewards, next_inner_states,next_outer_actions, dones = self.bull_inner_replay_buffer.sample(
-            self.inner_batch_size)
+        (inner_states,
+         outer_actions,
+         prev_weights,
+         future_ratios) = buffer.sample(self.inner_batch_size)
 
-        # 清零优化器梯度 (只清零一次)
-        self.bull_inner_critic_optim.zero_grad()
-        self.bull_inner_actor_optim.zero_grad()
-        self.bull_inner_alpha_optim.zero_grad()
+        actor_optim.zero_grad()
+        alpha_optim.zero_grad()
 
-        # --- Critic Update ---
-        with torch.no_grad():
-            next_prev_weights = actions
-            next_inner_actions, next_log_probs = self.bull_inner_actor(next_inner_states, next_outer_actions,next_prev_weights)
-            target_q1 = self.bull_inner_critic1_target(next_inner_states, next_prev_weights, next_inner_actions,
-                                                  next_outer_actions) * 1e6
-            target_q2 = self.bull_inner_critic2_target(next_inner_states, next_prev_weights, next_inner_actions,
-                                                  next_outer_actions) * 1e6
-            target_q = torch.min(target_q1, target_q2) - self.bull_inner_alpha * next_log_probs
-            target_q = rewards * 1e6 + self.gamma * target_q
+        # 1. 当前策略（基于 inner_states + outer_actions + prev_weights）生成内层权重
+        # inner_states: (B,N,5,F)
+        inner_actions, log_probs = actor(inner_states, outer_actions, prev_weights)  # (B,N), (B,1)
+        log_return_inner = torch.log(torch.sum(future_ratios * inner_actions, dim=-1) + 1e-8)
+        log_return_outer = torch.log(torch.sum(future_ratios * outer_actions, dim=-1) + 1e-8)
+        # 5. 内层的相对收益提升：
+        #    r_improve = log R_inner - log R_outer
+        r_improve = log_return_inner-log_return_outer  # (B,)
 
-        current_q1 = self.bull_inner_critic1(inner_states, prev_weights, actions, outer_actions) * 1e6
-        current_q2 = self.bull_inner_critic2(inner_states, prev_weights, actions, outer_actions) * 1e6
-        critic_loss = F.mse_loss(current_q1, target_q) + F.mse_loss(current_q2, target_q)
-        critic_loss.backward()
-        self.bull_inner_critic_optim.step()
+        # 6. 目标：最大化平均提升 => 最小化 -mean(r_improve)
+        improve_loss = -r_improve.mean() * 1e6
 
-        # --- Actor and Alpha Update ---
-        pred_inner_actions, log_probs = self.bull_inner_actor(inner_states, outer_actions, prev_weights)
-        q1_pred = self.bull_inner_critic1(inner_states, prev_weights, pred_inner_actions, outer_actions) * 1e6
-        q2_pred = self.bull_inner_critic2(inner_states, prev_weights, pred_inner_actions, outer_actions) * 1e6
-        actor_loss = ((self.bull_inner_alpha * log_probs) - torch.min(q1_pred, q2_pred)).mean()
-        actor_loss.backward()
-        self.bull_inner_actor_optim.step()
+        # 7. 熵正则（结构仿 outer）
+        alpha = log_alpha.exp()
+        entropy_loss = (alpha * log_probs).mean()
 
-        alpha_loss = -(self.bull_inner_alpha * (log_probs + self.bull_inner_target_entropy).detach()).mean(dim=0)
-        alpha_loss.backward()
-        self.bull_inner_alpha_optim.step()
+        # 8. alpha 自适应更新（和 outer 完全一致）
+        alpha_loss = -(alpha * (log_probs + target_entropy).detach()).mean(dim=0)
 
-        # 更新目标网络
-        self._soft_update(self.bull_inner_critic1_target, self.bull_inner_critic1)
-        self._soft_update(self.bull_inner_critic2_target, self.bull_inner_critic2)
+        total_loss = improve_loss + entropy_loss + alpha_loss
+        total_loss.backward()
+
+        actor_optim.step()
+        alpha_optim.step()
+
+        # ---------- 检查梯度是否产生 NaN/Inf ----------
+        bad_grad = False
+        for name, p in actor.named_parameters():
+            if p.grad is not None and not torch.isfinite(p.grad).all():
+                print(f"[梯度异常-actor] {name} grad 出现 NaN/Inf")
+                bad_grad = True
+
+        # log_alpha 在 alpha_optim 的 param_group 里
+        for group in alpha_optim.param_groups:
+            for p in group['params']:
+                if p.grad is not None and not torch.isfinite(p.grad).all():
+                    print("[梯度异常-alpha] grad 出现 NaN/Inf")
+                    bad_grad = True
+
+        if bad_grad:
+            # 打印关键调试信息
+            print("[调试] 由于梯度 NaN/Inf，跳过本次更新")
+            print("log_return_inner:", log_return_inner.detach().cpu().numpy()[:10])
+            print("log_return_outer:", log_return_outer.detach().cpu().numpy()[:10])
+            print("r_improve:", r_improve.detach().cpu().numpy()[:10])
+            print("log_probs:", log_probs.detach().cpu().numpy()[:10])
+            actor_optim.zero_grad()
+            alpha_optim.zero_grad()
+            return
+
+        return r_improve.detach().mean().item()
+
+    def bull_inner_update(self):
+        return self._inner_update_one_side(
+            buffer=self.bull_inner_replay_buffer,
+            actor=self.bull_inner_actor,
+            actor_optim=self.bull_inner_actor_optim,
+            log_alpha=self.bull_inner_log_alpha,
+            alpha_optim=self.bull_inner_alpha_optim,
+            target_entropy=self.bull_inner_target_entropy,
+        )
 
     def bear_inner_update(self):
-        if len(self.bear_inner_replay_buffer) < self.inner_batch_size:
-            return
+        return self._inner_update_one_side(
+            buffer=self.bear_inner_replay_buffer,
+            actor=self.bear_inner_actor,
+            actor_optim=self.bear_inner_actor_optim,
+            log_alpha=self.bear_inner_log_alpha,
+            alpha_optim=self.bear_inner_alpha_optim,
+            target_entropy=self.bear_inner_target_entropy,
+        )
 
-        # 采样大batch
-        inner_states, outer_actions, prev_weights, actions, rewards, next_inner_states, next_outer_actions, dones = self.bear_inner_replay_buffer.sample(
-            self.inner_batch_size)
-
-        # 清零优化器梯度 (只清零一次)
-        self.bear_inner_critic_optim.zero_grad()
-        self.bear_inner_actor_optim.zero_grad()
-        self.bear_inner_alpha_optim.zero_grad()
-
-        # --- Critic Update ---
-        with torch.no_grad():
-            next_prev_weights = actions
-            next_inner_actions, next_log_probs = self.bear_inner_actor(next_inner_states, next_outer_actions,
-                                                                  next_prev_weights)
-            target_q1 = self.bear_inner_critic1_target(next_inner_states, next_prev_weights, next_inner_actions,
-                                                  next_outer_actions) * 1e6
-            target_q2 = self.bear_inner_critic2_target(next_inner_states, next_prev_weights, next_inner_actions,
-                                                  next_outer_actions) * 1e6
-            target_q = torch.min(target_q1, target_q2) - self.bear_inner_alpha * next_log_probs
-            target_q = rewards * 1e6 + self.gamma * target_q
-
-        current_q1 = self.bear_inner_critic1(inner_states, prev_weights, actions, outer_actions) * 1e6
-        current_q2 = self.bear_inner_critic2(inner_states, prev_weights, actions, outer_actions) * 1e6
-        critic_loss = F.mse_loss(current_q1, target_q) + F.mse_loss(current_q2, target_q)
-        critic_loss.backward()
-        self.bear_inner_critic_optim.step()
-
-        # --- Actor and Alpha Update ---
-        pred_inner_actions, log_probs = self.bear_inner_actor(inner_states, outer_actions, prev_weights)
-        q1_pred = self.bear_inner_critic1(inner_states, prev_weights, pred_inner_actions, outer_actions) * 1e6
-        q2_pred = self.bear_inner_critic2(inner_states, prev_weights, pred_inner_actions, outer_actions) * 1e6
-        actor_loss = ((self.bear_inner_alpha * log_probs) - torch.min(q1_pred, q2_pred)).mean()
-        actor_loss.backward()
-        self.bear_inner_actor_optim.step()
-
-        alpha_loss = -(self.bear_inner_alpha * (log_probs + self.bear_inner_target_entropy).detach()).mean(dim=0)
-        alpha_loss.backward()
-        self.bear_inner_alpha_optim.step()
-
-        # 更新目标网络
-        self._soft_update(self.bear_inner_critic1_target, self.bear_inner_critic1)
-        self._soft_update(self.bear_inner_critic2_target, self.bear_inner_critic2)
-
+    # --------- 模型保存 / 加载 ---------
     def save_model(self, path):
         torch.save({
+            # outer
             'bull_outer_actor': self.bull_outer_actor.state_dict(),
-            'bull_outer_log_alpha': self.bull_outer_log_alpha,
-            'bull_outer_actor_optim': self.bull_outer_actor_optim.state_dict(),
-            'bull_outer_alpha_optim': self.bull_outer_alpha_optim.state_dict(),
-
             'bear_outer_actor': self.bear_outer_actor.state_dict(),
-            'bear_outer_log_alpha': self.bear_outer_log_alpha,
+            'bull_outer_log_alpha': self.bull_outer_log_alpha.detach().cpu(),
+            'bear_outer_log_alpha': self.bear_outer_log_alpha.detach().cpu(),
+            'bull_outer_actor_optim': self.bull_outer_actor_optim.state_dict(),
             'bear_outer_actor_optim': self.bear_outer_actor_optim.state_dict(),
+            'bull_outer_alpha_optim': self.bull_outer_alpha_optim.state_dict(),
             'bear_outer_alpha_optim': self.bear_outer_alpha_optim.state_dict(),
 
+            # inner
             'bull_inner_actor': self.bull_inner_actor.state_dict(),
-            'bull_inner_critic1': self.bull_inner_critic1.state_dict(),
-            'bull_inner_critic2': self.bull_inner_critic2.state_dict(),
-            'bull_inner_critic1_target': self.bull_inner_critic1_target.state_dict(),
-            'bull_inner_critic2_target': self.bull_inner_critic2_target.state_dict(),
-            'bull_inner_log_alpha': self.bull_inner_log_alpha,
-            'bull_inner_actor_optim': self.bull_inner_actor_optim.state_dict(),
-            'bull_inner_critic_optim': self.bull_inner_critic_optim.state_dict(),
-            'bull_inner_alpha_optim': self.bull_inner_alpha_optim.state_dict(),
-
             'bear_inner_actor': self.bear_inner_actor.state_dict(),
-            'bear_inner_critic1': self.bear_inner_critic1.state_dict(),
-            'bear_inner_critic2': self.bear_inner_critic2.state_dict(),
-            'bear_inner_critic1_target': self.bear_inner_critic1_target.state_dict(),
-            'bear_inner_critic2_target': self.bear_inner_critic2_target.state_dict(),
-            'bear_inner_log_alpha': self.bear_inner_log_alpha,
+            'bull_inner_log_alpha': self.bull_inner_log_alpha.detach().cpu(),
+            'bear_inner_log_alpha': self.bear_inner_log_alpha.detach().cpu(),
+            'bull_inner_actor_optim': self.bull_inner_actor_optim.state_dict(),
             'bear_inner_actor_optim': self.bear_inner_actor_optim.state_dict(),
-            'bear_inner_critic_optim': self.bear_inner_critic_optim.state_dict(),
+            'bull_inner_alpha_optim': self.bull_inner_alpha_optim.state_dict(),
             'bear_inner_alpha_optim': self.bear_inner_alpha_optim.state_dict(),
         }, path)
 
     def load_model(self, path, training=False, device=None):
         if device is None:
             device = self.device
-        checkpoint = torch.load(path, map_location=device)
+        ckpt = torch.load(path, map_location=device)
 
-        # Load model weights
-        self.bull_outer_actor.load_state_dict(checkpoint['bull_outer_actor'])
-        self.bear_outer_actor.load_state_dict(checkpoint['bear_outer_actor'])
-        self.bull_inner_actor.load_state_dict(checkpoint['bull_inner_actor'])
-        self.bear_inner_actor.load_state_dict(checkpoint['bear_inner_actor'])
+        # --- outer weights ---
+        self.bull_outer_actor.load_state_dict(ckpt['bull_outer_actor'])
+        self.bear_outer_actor.load_state_dict(ckpt['bear_outer_actor'])
 
-        if training==True:
-            self.bear_inner_critic1.load_state_dict(checkpoint['bear_inner_critic1'])
-            self.bear_inner_critic2.load_state_dict(checkpoint['bear_inner_critic2'])
-            self.bear_inner_critic1_target.load_state_dict(checkpoint['bear_inner_critic1_target'])
-            self.bear_inner_critic2_target.load_state_dict(checkpoint['bear_inner_critic2_target'])
-            self.bull_inner_critic1.load_state_dict(checkpoint['bull_inner_critic1'])
-            self.bull_inner_critic2.load_state_dict(checkpoint['bull_inner_critic2'])
-            self.bull_inner_critic1_target.load_state_dict(checkpoint['bull_inner_critic1_target'])
-            self.bull_inner_critic2_target.load_state_dict(checkpoint['bull_inner_critic2_target'])
-            # Load optimizer states and log_alpha for continued training
-            self.bull_outer_log_alpha = checkpoint['bull_outer_log_alpha']
-            self.bull_outer_actor_optim.load_state_dict(checkpoint['bull_outer_actor_optim'])
-            self.bull_outer_alpha_optim.load_state_dict(checkpoint['bull_outer_alpha_optim'])
+        if 'bull_outer_log_alpha' in ckpt:
+            self.bull_outer_log_alpha.data.copy_(ckpt['bull_outer_log_alpha'].to(device))
+        if 'bear_outer_log_alpha' in ckpt:
+            self.bear_outer_log_alpha.data.copy_(ckpt['bear_outer_log_alpha'].to(device))
 
-            self.bear_outer_log_alpha = checkpoint['bear_outer_log_alpha']
-            self.bear_outer_actor_optim.load_state_dict(checkpoint['bear_outer_actor_optim'])
-            self.bear_outer_alpha_optim.load_state_dict(checkpoint['bear_outer_alpha_optim'])
+        # --- inner weights ---
+        if 'bull_inner_actor' in ckpt:
+            self.bull_inner_actor.load_state_dict(ckpt['bull_inner_actor'])
+        if 'bear_inner_actor' in ckpt:
+            self.bear_inner_actor.load_state_dict(ckpt['bear_inner_actor'])
 
-            self.bull_inner_log_alpha = checkpoint['bull_inner_log_alpha']
-            self.bull_inner_actor_optim.load_state_dict(checkpoint['bull_inner_actor_optim'])
-            self.bull_inner_critic_optim.load_state_dict(checkpoint['bull_inner_critic_optim'])
+        if 'bull_inner_log_alpha' in ckpt:
+            self.bull_inner_log_alpha.data.copy_(ckpt['bull_inner_log_alpha'].to(device))
+        if 'bear_inner_log_alpha' in ckpt:
+            self.bear_inner_log_alpha.data.copy_(ckpt['bear_inner_log_alpha'].to(device))
 
-            self.bear_inner_log_alpha = checkpoint['bear_inner_log_alpha']
-            self.bear_inner_actor_optim.load_state_dict(checkpoint['bear_inner_actor_optim'])
-            self.bear_inner_critic_optim.load_state_dict(checkpoint['bear_inner_critic_optim'])
+        if training:
+            # optim state 恢复
+            if 'bull_outer_actor_optim' in ckpt:
+                self.bull_outer_actor_optim.load_state_dict(ckpt['bull_outer_actor_optim'])
+            if 'bear_outer_actor_optim' in ckpt:
+                self.bear_outer_actor_optim.load_state_dict(ckpt['bear_outer_actor_optim'])
+            if 'bull_outer_alpha_optim' in ckpt:
+                self.bull_outer_alpha_optim.load_state_dict(ckpt['bull_outer_alpha_optim'])
+            if 'bear_outer_alpha_optim' in ckpt:
+                self.bear_outer_alpha_optim.load_state_dict(ckpt['bear_outer_alpha_optim'])
 
-            self.bull_inner_alpha_optim.load_state_dict(checkpoint['bull_inner_alpha_optim'])
-            self.bear_inner_alpha_optim.load_state_dict(checkpoint['bear_inner_alpha_optim'])
+            if 'bull_inner_actor_optim' in ckpt:
+                self.bull_inner_actor_optim.load_state_dict(ckpt['bull_inner_actor_optim'])
+            if 'bear_inner_actor_optim' in ckpt:
+                self.bear_inner_actor_optim.load_state_dict(ckpt['bear_inner_actor_optim'])
+            if 'bull_inner_alpha_optim' in ckpt:
+                self.bull_inner_alpha_optim.load_state_dict(ckpt['bull_inner_alpha_optim'])
+            if 'bear_inner_alpha_optim' in ckpt:
+                self.bear_inner_alpha_optim.load_state_dict(ckpt['bear_inner_alpha_optim'])
 
-            # Set models to training mode
             self.bull_outer_actor.train()
             self.bear_outer_actor.train()
-
-
             self.bull_inner_actor.train()
-            self.bull_inner_critic1.train()
-            self.bull_inner_critic2.train()
             self.bear_inner_actor.train()
-            self.bear_inner_critic1.train()
-            self.bear_inner_critic2.train()
-
         else:
-            # Original behavior for evaluation
-            self.bull_outer_log_alpha = checkpoint['bull_outer_log_alpha']
-            self.bear_outer_log_alpha = checkpoint['bear_outer_log_alpha']
-            
             self.bull_outer_actor.eval()
             self.bear_outer_actor.eval()
             self.bull_inner_actor.eval()
             self.bear_inner_actor.eval()
 
     def load_outer_models(self, path, device=None):
-        """
-        Loads only the outer actor models from a checkpoint.
-        """
         if device is None:
             device = self.device
         print(f"Loading pre-trained OUTER models from: {path}")
-        checkpoint = torch.load(path, map_location=device)
+        ckpt = torch.load(path, map_location=device)
 
-        self.bull_outer_actor.load_state_dict(checkpoint['bull_outer_actor'])
-        self.bear_outer_actor.load_state_dict(checkpoint['bear_outer_actor'])
+        self.bull_outer_actor.load_state_dict(ckpt['bull_outer_actor'])
+        self.bear_outer_actor.load_state_dict(ckpt['bear_outer_actor'])
 
-        # Set outer models to evaluation mode as they are frozen
         self.bull_outer_actor.eval()
         self.bear_outer_actor.eval()
-        
+
         print("Successfully loaded and froze outer models.")

@@ -179,7 +179,7 @@ class Hier_Env(gym.Env):
         state = self.features[:, start:end, :]
         inner_state = (state - self.outer_window_means[:, t-1:t, :]) / (self.outer_window_stds[:, t-1:t, :] + 1e-8)
 
-        return inner_state.squeeze(dim=1)
+        return inner_state
 
 
     def reset(self):
@@ -255,17 +255,11 @@ class Hier_Env(gym.Env):
         # === 奖励计算修改 ===
         # 计算内、外层动作在未来一天产生的对数收益
         future_price_change_ratio = self.ratio[:, self.day]
-        log_return_inner = torch.log(torch.sum(future_price_change_ratio * weights) + 1e-8)
-        log_return_outer = torch.log(torch.sum(future_price_change_ratio * outer_action) + 1e-8)
-
-        # 新的奖励 = 内层对数收益 - 外层对数收益
-        reward = log_return_inner - log_return_outer
         self.step_idx += 1
 
         # 更新状态
         self.portfolio_value = new_value
         self.prev_weights = weights.clone()  # 开盘决定的真实weights
-
         self.day += 1
 
         # 5. 获取下一个状态（GPU Tensor）
@@ -286,7 +280,6 @@ class Hier_Env(gym.Env):
             "portfolio_value": self.portfolio_value,
             "date": date,
             "transaction_cost": transaction_cost,
-            "returns": reward, # 返回新的差值奖励
             "actions": action,
             "outer_actions": outer_action,
         }
@@ -314,11 +307,6 @@ class Hier_Env(gym.Env):
         # === 奖励计算修改 ===
         # 计算内、外层动作在未来一天产生的对数收益
         future_price_change_ratio = self.ratio[:, self.day]
-        log_return_inner = torch.log(torch.sum(future_price_change_ratio * weights) + 1e-8)
-        log_return_outer = torch.log(torch.sum(future_price_change_ratio * outer_action) + 1e-8)
-
-        # 新的奖励 = 内层对数收益 - 外层对数收益
-        reward = log_return_inner - log_return_outer
         self.step_idx += 1
 
         # 更新状态
@@ -351,12 +339,11 @@ class Hier_Env(gym.Env):
             "portfolio_value": self.portfolio_value,
             "date": date,
             "transaction_cost": transaction_cost,
-            "returns": reward, # 返回新的差值奖励
             "actions": action,
             "outer_actions": outer_action,
         }
 
-        return next_future_T_price, next_outer_state, next_inner_state, weights, next_outer_action, reward, next_sign, next_inner_sign, next_stocks_score, done, info
+        return next_future_T_price, next_outer_state, next_inner_state, weights, next_outer_action, future_price_change_ratio, next_sign, next_inner_sign, next_stocks_score, done, info
 
     def test_step(self, action: torch.Tensor, outer_action: torch.Tensor):
         weights = action.flatten()
@@ -420,7 +407,7 @@ class Hier_Env(gym.Env):
         if done:
             self._terminal_routine()
 
-        return next_outer_state, next_inner_state, weights,next_outer_action, next_sign,next_inner_sign, next_stocks_score, done, info
+        return next_outer_state, next_inner_state, weights,next_outer_action, next_sign, next_inner_sign, next_stocks_score, done, info
 
 
     def _terminal_routine(self):

@@ -578,12 +578,12 @@ def main(csv_paths,
          seq_len=256,
          stride=8,
          hidden_dim=32,
-         K=2,
+         K=3,
          lambda_switch=1,
          lr=1e-3,
          batch_size=64,
          epochs=10,
-         out_dir="ssm_multi_outputs_hushen",
+         out_dir="ssm_multi_outputs_K=3",
          device_str='cuda' if torch.cuda.is_available() else 'cpu'):
     """
     csv_paths: list[str]，每个路径是一只资产

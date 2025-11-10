@@ -77,7 +77,7 @@ class HierTrading:
         self.args.test_episodes = config.test_episodes
         self.args.feature_extractor = 'HierAgent'
         self.args.Envtype = 'Hier'
-        self.args.lastfix = '国内股市-sharpe框-纠错'
+        self.args.lastfix = 'outer_inner_PG'
         self.logger.info("\n=== 参数配置 ===")
         for arg in vars(self.args):
             self.logger.info(f"{arg}: {getattr(self.args, arg)}")
@@ -142,48 +142,34 @@ class HierTrading:
                 while not done:
                     # 说明从t=0开始运行
                     if outer_action is None:
-                        if sign == 1:  # 针对不同市场，选择不同的投资标的，熊市选股更严格，数量更少，希望通过股票间价差规避市场下行风险
-                            # 说明进入一个新窗口，需要更新outer_action，也就是说最多持续self.T步，之后还会因为市场切换，出现action调整
-                            outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score,
-                                                                                             deterministic=True)
-                            # --- Inner action selection (with exploration) ---
+                        # --- 外层决策（无梯度）---
+                        with torch.no_grad():
+                            if sign == 1:
+                                outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score, deterministic=True)
+                            else:
+                                outer_action, _ = self.agent.select_bear_outer_action(outer_state, stocks_score, deterministic=True)
+                                # --- Inner action selection (with exploration) ---
                             action = self.agent.select_bull_inner_action(
                                 inner_state, outer_action, prev_weight, deterministic=True
                             )
-
-                            next_outer_state, next_inner_state, next_prev_weight,next_outer_action, next_sign,next_stocks_score, done, info = self.env.test_step(
+                            next_outer_state, next_inner_state, next_prev_weight,next_outer_action, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.test_step(
                                 action, outer_action)
-                            realtime_outer_action = next_outer_action
-                        else:
-                            outer_action, _ = self.agent.select_bear_outer_action(outer_state, stocks_score,
-                                                                                             deterministic=True)
-                            # --- Inner action selection (with exploration) ---
-                            action = self.agent.select_bear_inner_action(
-                                inner_state, outer_action, prev_weight, deterministic=True
-                            )
-
-                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign,next_stocks_score, done, info = self.env.test_step(
-                                action, outer_action)
-                            realtime_outer_action = next_outer_action
+                        realtime_outer_action = next_outer_action
                         step += 1
-
                     else:
-                        if sign == 1:
-                            action = self.agent.select_bull_inner_action(
-                                inner_state, realtime_outer_action, prev_weight, deterministic=True
-                            )
-                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign,next_stocks_score, done, info = self.env.test_step(
+                        # --- 内层决策与环境交互 ---
+                        if next_inner_sign == 1:
+                            action = self.agent.select_bull_inner_action(inner_state, realtime_outer_action, prev_weight,
+                                                                         deterministic=True)
+                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action,next_sign, next_inner_sign, next_stocks_score, done, info = self.env.test_step(
                                 action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
                         else:
-                            action = self.agent.select_bear_inner_action(
-                                inner_state, realtime_outer_action, prev_weight, deterministic=True
-                            )
-                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign,next_stocks_score, done, info = self.env.test_step(
+                            action = self.agent.select_bear_inner_action(inner_state, realtime_outer_action, prev_weight,
+                                                                         deterministic=True)
+                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.test_step(
                                 action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
+                        realtime_outer_action = next_outer_action
                         step += 1
-
                     inner_state, prev_weight = next_inner_state, next_prev_weight
 
                     # 超过最大投资时间步，或者出现了牛熊反转
@@ -194,11 +180,9 @@ class HierTrading:
                         stocks_score = next_stocks_score
                         step = 0
                         if sign == 1:
-                            realtime_outer_action, _ = self.agent.select_bull_outer_action(outer_state,stocks_score,
-                                                                                                      deterministic=True)
+                            realtime_outer_action, _ = self.agent.select_bull_outer_action(outer_state,stocks_score, deterministic=True)
                         else:
-                            realtime_outer_action, _ = self.agent.select_bear_outer_action(outer_state,stocks_score,
-                                                                                                      deterministic=True)
+                            realtime_outer_action, _ = self.agent.select_bear_outer_action(outer_state,stocks_score, deterministic=True)
                         outer_action = realtime_outer_action
                     # 4. 记录每轮结果（均为标量）
                     episode_values.append(info['portfolio_value'])
@@ -230,9 +214,12 @@ class HierTrading:
 
     def run_train(self):
         """训练模式运行 (Outer: SAC, Inner: SAC)"""
-        reward_history = []
         value_history = []
         steps_history = []
+        bull_outer_sharpe_history = []
+        bear_outer_sharpe_history = []
+        bull_inner_improve_history = []
+        bear_inner_improve_history = []
         # sharpe_history = []
         self.logger.info(f"开始训练，共{self.args.train_episodes}轮 (Outer: SAC, Inner: SAC)")
 
@@ -248,145 +235,102 @@ class HierTrading:
                 # outer_prices指的是投资当天到未来一段时间的调整开盘价
                 outer_prices, outer_state, inner_state, prev_weight, sign, stocks_score = self.env.reset()
                 # outer_action应该建议窗口开始选哪几个投资，保持什么样的权重
-                total_reward = 0.0
                 done = False
                 outer_action = None
                 up += 1
 
                 while not done:
-                    # 说明从t=0开始运行
                     if outer_action is None:
-                        if sign == 1: # 针对不同市场，选择不同的投资标的，熊市选股更严格，数量更少，希望通过股票间价差规避市场下行风险
-                            #说明进入一个新窗口，需要更新outer_action，也就是说最多持续self.T步，之后还会因为市场切换，出现action调整
-                            outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score, deterministic=False)
-                            # --- Inner action selection (with exploration) ---
-                            action = self.agent.select_bull_inner_action(
-                                inner_state, outer_action, prev_weight, deterministic=False
-                            )
+                        # --- 外层决策（无梯度）---
+                        with torch.no_grad():
+                            if sign == 1:
+                                outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score,
+                                                                                      deterministic=False)
+                            else:
+                                outer_action, _ = self.agent.select_bear_outer_action(outer_state, stocks_score,
+                                                                                      deterministic=False)
+                            # 由于筛选机制，因此外层初始一定都是处于上涨阶段的股票
+                            action = self.agent.select_bull_inner_action(inner_state, outer_action, prev_weight,
+                                                                         deterministic=False)
+                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, future_ratio, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(
+                                action, outer_action)
+                            self.agent.store_bull_inner_transition(inner_state, outer_action, prev_weight, future_ratio)
 
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_stocks_score, done, info = self.env.step(action, outer_action)
-                            realtime_outer_action = next_outer_action
-                            # --- Inner agent stores transition in replay buffer ---
-                            self.agent.store_bull_inner_transition(
-                                inner_state, outer_action,  prev_weight,
-                                action, reward, next_inner_state, done
-                            )
-
-                        else:
-                            outer_action,  _ = self.agent.select_bear_outer_action(outer_state,stocks_score, deterministic=False)
-                            # --- Inner action selection (with exploration) ---
-                            action = self.agent.select_bear_inner_action(
-                                inner_state, outer_action,  prev_weight, deterministic=False
-                            )
-
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_stocks_score, done, info = self.env.step(action, outer_action)
-                            realtime_outer_action = next_outer_action
-
-                            # --- Inner agent stores transition in replay buffer ---
-                            self.agent.store_bear_inner_transition(
-                                inner_state, outer_action,  prev_weight,
-                                action, reward, next_inner_state, done
-                            )
+                        realtime_outer_action = next_outer_action
                         step += 1
 
                     else:
-                        if sign == 1:
-                            action = self.agent.select_bull_inner_action(
-                                inner_state, realtime_outer_action,  prev_weight, deterministic=False
-                            )
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_stocks_score, done, info = self.env.step(
+                        # --- 内层决策与环境交互 ---
+                        if next_inner_sign == 1:
+                            action = self.agent.select_bull_inner_action(inner_state, realtime_outer_action,
+                                                                         prev_weight, deterministic=False)
+                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, future_ratio, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(
                                 action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
-
-                            # --- Inner agent stores transition in replay buffer ---
-                            self.agent.store_bull_inner_transition(
-                                inner_state, realtime_outer_action,  prev_weight,
-                                action, reward, next_inner_state, done
-                            )
+                            self.agent.store_bull_inner_transition(inner_state, realtime_outer_action, prev_weight, future_ratio)
                         else:
-                            action = self.agent.select_bear_inner_action(
-                                inner_state, realtime_outer_action,  prev_weight, deterministic=False
-                            )
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_stocks_score, done, info = self.env.step(
+                            action = self.agent.select_bear_inner_action(inner_state, realtime_outer_action,
+                                                                         prev_weight, deterministic=False)
+                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, future_ratio, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(
                                 action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
+                            self.agent.store_bear_inner_transition(inner_state, realtime_outer_action, prev_weight, future_ratio)
 
-                            self.agent.store_bear_inner_transition(
-                                inner_state, realtime_outer_action, prev_weight,
-                                action, reward, next_inner_state, done
-                            )
+                        realtime_outer_action = next_outer_action
                         step += 1
 
-                    total_reward += reward.item()
                     inner_state, prev_weight = next_inner_state, next_prev_weight
 
-                    # 超过最大投资时间步，或者出现了牛熊反转
-                    if  step == self.T or (sign*next_sign == -1):
-                        if sign ==1 and step>=5: # 如果没有满足最小时间窗口，不值得作为outer_action（较长期决策）
-                            # Store the completed outer transition
-                            self.agent.store_bull_outer_transition(
-                                outer_state,
-                                outer_action,             # 每次初始的建议资产组合
-                                outer_prices,
-                                step,                   # 记录持续窗口天数, 用来计算策略产生的夏普率
-                                stocks_score,
-                                next_outer_state,         # The next state
-                                done                      # Is the episode over
-                            )
-                        elif sign == -1 and step>=5:
-                            # Store the completed outer transition
-                            self.agent.store_bear_outer_transition(
-                                outer_state,
-                                outer_action,             # 每次初始的建议资产组合
-                                outer_prices,
-                                step,                   # 记录持续窗口天数, 用来计算策略产生的夏普率
-                                stocks_score,
-                                next_outer_state,         # The next state
-                                done                      # Is the episode over
-                            )
-
-                        # Prepare for next outer step
+                    if step == self.T or (sign * next_sign == -1 and step>24):
+                        if sign == 1:
+                            self.agent.store_bull_outer_transition(outer_state, outer_action, outer_prices, step,
+                                                                   stocks_score, next_outer_state, done)
+                        else:
+                            self.agent.store_bear_outer_transition(outer_state, outer_action, outer_prices, step,
+                                                                   stocks_score, next_outer_state, done)
                         outer_state = next_outer_state
-                        outer_prices = next_outer_prices
                         stocks_score = next_stocks_score
                         sign = next_sign
                         step = 0
-                        if sign == 1:
-                            realtime_outer_action,  _ = self.agent.select_bull_outer_action(outer_state,stocks_score, deterministic=False)
-
-                        else:
-                            realtime_outer_action,  _ = self.agent.select_bear_outer_action(outer_state,stocks_score, deterministic=False)
+                        # --- 外层决策（无梯度）---
+                        with torch.no_grad():
+                            if sign == 1:
+                                realtime_outer_action, _ = self.agent.select_bull_outer_action(outer_state,
+                                                                                               stocks_score,
+                                                                                               deterministic=False)
+                            else:
+                                realtime_outer_action, _ = self.agent.select_bear_outer_action(outer_state,
+                                                                                               stocks_score,
+                                                                                               deterministic=False)
                         outer_action = realtime_outer_action
-                    continue_step+=1
+                    continue_step += 1
 
 
                 # --- Agent updates at the end of the episode --
                 if up % 96 == 0:
-                    self.agent.bull_outer_update()
-                    self.agent.bear_outer_update()
+                    #
+                    mean_bull_sharp = self.agent.bull_outer_update()
+                    mean_bear_sharp = self.agent.bear_outer_update()
                     up = 0
-                self.agent.bull_inner_update()
-                self.agent.bear_inner_update()
-
+                    bull_outer_sharpe_history.append(mean_bull_sharp)
+                    bear_outer_sharpe_history.append(mean_bear_sharp)
+                mean_bull_more = self.agent.bull_inner_update()
+                bear_bear_more = self.agent.bear_inner_update()
+                bull_inner_improve_history.append(mean_bull_more)
+                bear_inner_improve_history.append(bear_bear_more)
                 # --- Logging and history ---
-                reward_history.append(total_reward)
                 value_history.append(info['portfolio_value'].item())
                 steps_history.append(continue_step)
                 final_portfolio_value = info['portfolio_value'].item()
 
                 batch_pbar.set_postfix({
                     'Ba': f"{i + 1}/{batch_len}",
-                    'Rew': f"{total_reward:.3f}",
                     'Val': f"{final_portfolio_value:.4f}",
                     'St': step
                 })
 
-            avg_reward = np.mean(reward_history[-batch_len:])
             avg_value = np.mean(value_history[-batch_len:])
             avg_steps = np.mean(steps_history[-batch_len:])
             self.logger.info(
                 f"Episode {ep + 1:4d} | "
-                f"Avg Reward : {avg_reward:7.2f} | "
                 f"Avg Value: {avg_value:8.2f} | "
                 f"Avg Steps: {avg_steps:.1f}"
             )
@@ -395,33 +339,106 @@ class HierTrading:
             self.agent.save_model(model_path)
             self.logger.info(f"模型已保存到: {model_path}")
 
-        pic_path = os.path.join(self.dir_path, 'training_history.png')
-        window_size = config.days
-        smoothed_value_history = np.convolve(value_history, np.ones(window_size)/window_size, mode='valid')
-        smoothed_epi = list(range(window_size, len(value_history) + 1))
-        smoothed_reward_history = np.convolve(reward_history, np.ones(window_size) / window_size,mode = 'valid')
-        smoothed_epi_reward = list(range(window_size, len(reward_history) + 1))
+        # 平滑函数
+        def smooth_series(series, k):
+            series = np.asarray(series, dtype=float)
+            if series.size == 0:
+                return None, None
+            k = max(1, min(k, series.size))
+            kernel = np.ones(k, dtype=float) / float(k)
+            y = np.convolve(series, kernel, mode='valid')
+            x = np.arange(len(y)) + (k - 1)
+            return x, y
 
+        # ========= 图 1：组合价值曲线（平滑） =========
+        value_fig_path = os.path.join(self.dir_path, "training_value_curve.png")
 
-        plt.figure(figsize=(18, 6))
-        plt.subplot(1, 2, 1)
-        plt.plot(smoothed_epi, smoothed_value_history, label='Smoothed Portfolio Value')
-        plt.title("Portfolio Value History")
-        plt.xlabel("Batch")
-        plt.legend()
-        plt.subplot(1, 2, 2)
-        plt.plot(smoothed_epi_reward, smoothed_reward_history, label='Raw Reward')
-        plt.title("Reward History")
-        plt.xlabel("Batch")
-        plt.legend()
-        # plt.subplot(1, 3, 3)
-        # plt.plot(range(1, len(sharpe_history) + 1), sharpe_history, label='Smoothed Sharpe Ratio')
-        # plt.title("Outer Action Sharpe Ratio History")
-        # plt.xlabel("Outer Step")
-        # plt.legend()
-        # plt.tight_layout()
-        # plt.savefig(pic_path)
-        # plt.close()
+        if len(value_history) > 0:
+            # 用 config.days 做平滑窗口，太大会自动截断
+            window_size = max(1, min(config.days, len(value_history)))
+            v_x, v_y = smooth_series(value_history, k=window_size)
+
+            plt.figure(figsize=(10, 5))
+            if v_y is not None:
+                plt.plot(v_x, v_y, label='Smoothed Portfolio Value')
+            else:
+                # 数据太少就画原始
+                plt.plot(value_history, label='Portfolio Value')
+            plt.title("Portfolio Value History")
+            plt.xlabel("Step")
+            plt.ylabel("Portfolio Value")
+            plt.grid(True)
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(value_fig_path, dpi=200)
+            plt.close()
+            self.logger.info(f"组合价值曲线保存到: {value_fig_path}")
+        else:
+            self.logger.warning("value_history 为空，未生成组合价值曲线图。")
+
+        # ========= 图 2：2x2 子图：outer/inner 牛熊 =========
+        metric_fig_path = os.path.join(self.dir_path, "training_outer_inner_metrics.png")
+
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+        fig.subplots_adjust(hspace=0.3, wspace=0.25)
+
+        # 左上：outer 牛市 Sharpe
+        x_bull_s, y_bull_s = smooth_series(bull_outer_sharpe_history, k=50)
+        ax = axes[0, 0]
+        if y_bull_s is not None:
+            ax.plot(x_bull_s, y_bull_s, label='Bull Outer Sharpe (smoothed)')
+        elif len(bull_outer_sharpe_history) > 0:
+            ax.plot(bull_outer_sharpe_history, label='Bull Outer Sharpe')
+        ax.set_title("Outer Bull Market Sharpe")
+        ax.set_xlabel("Update Step")
+        ax.set_ylabel("Sharpe")
+        ax.grid(True)
+        ax.legend()
+
+        # 右上：outer 熊市 Sharpe
+        x_bear_s, y_bear_s = smooth_series(bear_outer_sharpe_history, k=50)
+        ax = axes[0, 1]
+        if y_bear_s is not None:
+            ax.plot(x_bear_s, y_bear_s, label='Bear Outer Sharpe (smoothed)')
+        elif len(bear_outer_sharpe_history) > 0:
+            ax.plot(bear_outer_sharpe_history, label='Bear Outer Sharpe')
+        ax.set_title("Outer Bear Market Sharpe")
+        ax.set_xlabel("Update Step")
+        ax.set_ylabel("Sharpe")
+        ax.grid(True)
+        ax.legend()
+
+        # 左下：inner 牛市 ΔlogR
+        x_bull_i, y_bull_i = smooth_series(bull_inner_improve_history, k=50)
+        ax = axes[1, 0]
+        if y_bull_i is not None:
+            ax.plot(x_bull_i, y_bull_i, label='Bull Inner ΔlogR (smoothed)')
+        elif len(bull_inner_improve_history) > 0:
+            ax.plot(bull_inner_improve_history, label='Bull Inner ΔlogR')
+        ax.set_title("Inner Bull Market Relative Improvement")
+        ax.set_xlabel("Update Step")
+        ax.set_ylabel("Δ log R")
+        ax.grid(True)
+        ax.legend()
+
+        # 右下：inner 熊市 ΔlogR
+        x_bear_i, y_bear_i = smooth_series(bear_inner_improve_history, k=50)
+        ax = axes[1, 1]
+        if y_bear_i is not None:
+            ax.plot(x_bear_i, y_bear_i, label='Bear Inner ΔlogR (smoothed)')
+        elif len(bear_inner_improve_history) > 0:
+            ax.plot(bear_inner_improve_history, label='Bear Inner ΔlogR')
+        ax.set_title("Inner Bear Market Relative Improvement")
+        ax.set_xlabel("Update Step")
+        ax.set_ylabel("Δ log R")
+        ax.grid(True)
+        ax.legend()
+
+        plt.tight_layout()
+        plt.savefig(metric_fig_path, dpi=200)
+        plt.close(fig)
+
+        self.logger.info(f"outer/inner 牛熊指标图保存到: {metric_fig_path}")
 
 
     def run(self):
@@ -429,8 +446,8 @@ class HierTrading:
         self.logger.info('开始执行流程')
 
         action_path = os.path.join(self.dir_path, 'actions')
-        if not os.path.exists(action_path):
-            os.makedirs(action_path)
+        # if not os.path.exists(action_path):
+        #     os.makedirs(action_path)
         # self.args.mode = 'train'
         # self.env = self.create_env(
         #     'train',
@@ -452,7 +469,7 @@ class HierTrading:
         action_dim = self.env.action_dim
         self.agent = self.create_agent(action_dim, self.args.agent_type, self.args.feature_extractor)
 
-        model_path = os.path.join(self.dir_path, 'portfolio_model-1.pth')
+        model_path = os.path.join(self.dir_path, 'portfolio_model-0.pth')
         if os.path.exists(model_path):
             self.agent.load_model(model_path, training=False)
             self.logger.info(f"成功加载模型：{model_path}")
