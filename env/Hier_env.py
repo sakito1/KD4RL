@@ -66,28 +66,15 @@ class Hier_Env(gym.Env):
         # 从数据集中获取股票信息
         self.stocks = stocks  # 股票列表
         # 加载关键数据，返回array格式的数据
-        data_tensor, _, self.all_dates, _, _, prices, days_feature = process_files(self.dataset['data_path'], self.stocks,self.features_name, self.temporals_name)
-        self.bull_matrix = Datamatrix_bull(
-            file_paths=config.dataset['data_path'],
-            stocks=stocks,
-            ).loc[self.all_dates]
-
-        # 按行计算平均值（axis=1），生成Series
-        self.bull_score = self.bull_matrix.mean(axis=1)
-
-        # 可给Series命名
-        self.bull_score.name = 'bull_score'
-
-
+        data_tensor, self.ssm_hidden, self.all_dates, _, _, prices, days_feature = process_files(self.dataset['data_path'], self.stocks,self.features_name, self.temporals_name)
         # numpy -> GPU Tensor（float32，减少显存占用）
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.bull_matrix = torch.tensor(self.bull_matrix.to_numpy(), dtype=torch.float32).to(self.device)
         prices = torch.tensor(prices, dtype=torch.float32, device=self.device)
-
 
         assert data_tensor.shape[0] == days_feature.shape[0], "资产数量不一致"
         assert data_tensor.shape[1] == days_feature.shape[1], "天数不一致"
 
+        # 真实复权开盘价价格比，真实复权开盘价
         self.ratio = prices[:,1:,4]/prices[:,:-1, 4]
         self.odj_price = prices[:,:,4]
 
@@ -111,6 +98,7 @@ class Hier_Env(gym.Env):
         # 用来记录运行的轮数
         self.episode = 0
         self.features = torch.tensor(self.features, dtype=torch.float32, device=self.device)
+        self.ssm_hidden = torch.tensor(self.ssm_hidden, dtype=torch.float32, device=self.device)
         # === 预计算所有外层窗口的均值和方差 ===
         num_stocks, total_days, num_feats = self.features.shape
         # 初始化GPU上的均值/方差Tensor（替代np.zeros）
@@ -130,6 +118,24 @@ class Hier_Env(gym.Env):
         T = self.num_days-outer_window-config.min_trade_days-1
         self.train_start = [i + self.outer_window for i in range(T)]
         self.outer_horizon = config.outer_horizon
+
+        #SSM相关参数
+        self.use_gmm_in_train = (self.mode == "train") and getattr(config,"use_gmm_in_train")
+        self.gmm_K = getattr(config, "gmm_K", 3)
+        self.gmm_sigma_floor = getattr(config, "gmm_sigma_floor", 1e-4)
+        self.pi = None  # (T, N, K)
+        self.mu = None  # (T, N, K)
+        self.sigma = None  # (T, N, K)
+
+        if self.use_gmm_in_train and (self.pi is None):
+            if self.logger:
+                self.logger.warning("[GMM] 未能读取混合分布参数，训练期回退为真实收益。")
+            self.use_gmm_in_train = False
+
+        if self.logger:
+            self.logger.info(f"[ENV] mode={self.mode}, use_gmm_in_train={self.use_gmm_in_train}, "
+                             f"N={self.num_stocks}, K={self.gmm_K}")
+
 
     def get_date_index(self, date_str):
         """
@@ -163,10 +169,11 @@ class Hier_Env(gym.Env):
         if t is None:
             t = self.day
         start = t - self.outer_window
-        end = t  # 包含t，self.day=240时，取0-239, 那么score应按照239这天的牛熊决定第二天的动作是牛市行为还是熊市行为
+        end = t  # 包含t，self.day=240时，取0-239
         state = self.features[:, start:end, :]
         outer_state = (state - self.outer_window_means[:, t-1:t, :]) / (self.outer_window_stds[:, t-1:t, :] + 1e-8)
-        return outer_state
+        outer_ssm_hidden = self.ssm_hidden[:,start:end,:]
+        return outer_state, outer_ssm_hidden
 
     # 对于单个时间步的特征来说，需要对特征利用过去的数值窗口做归一化
     # 现将归一化的标准用outer_state的统计量进行表示
@@ -178,8 +185,8 @@ class Hier_Env(gym.Env):
         end = t  # 包含t，self.day=240时，取239
         state = self.features[:, start:end, :]
         inner_state = (state - self.outer_window_means[:, t-1:t, :]) / (self.outer_window_stds[:, t-1:t, :] + 1e-8)
-
-        return inner_state
+        inner_ssm_hidden = self.ssm_hidden[:,start:end,:]
+        return inner_state, inner_ssm_hidden
 
 
     def reset(self):
@@ -192,22 +199,17 @@ class Hier_Env(gym.Env):
         self.prev_weights = torch.ones(self.num_stocks, dtype=torch.float32, device=self.device) / self.num_stocks
         self.prev_outer_weigths = None
         # 获取GPU上的状态
-        outer_state = self.get_outer_state()
-        inner_state = self.get_inner_state()
+        outer_state, outer_ssm_hidden = self.get_outer_state(self.day)
+        inner_state, inner_ssm_hidden = self.get_inner_state(self.day)
         # self.day表示决策时间，由于牛熊市是通过开盘价计算的，此时是决策时间点，我也知道此时处在什么市场环境，做什么决策
-        score = self.bull_score.iloc[self.day]
-        stocks_score = self.bull_matrix[self.day,:]
         outer_prices = self.odj_price[:, self.day : self.day + self.outer_horizon+1]
         # 奖励存储：用GPU Tensor（替代np.empty）
         self.fines = torch.empty(self.outer_horizon, dtype=torch.float32, device=self.device)
         self.step_idx = 0
         self.idx += 1
-        if score >= 0.5:
-            sign = 1
-        else:
-            sign = -1
+
         # 返回GPU上的Tensor（供模型直接使用，无需迁移）
-        return outer_prices, outer_state, inner_state, self.prev_weights, sign, stocks_score
+        return outer_prices, outer_state, inner_state, outer_ssm_hidden, inner_ssm_hidden, self.prev_weights
 
     def test_reset(self):
         self.day = self.start_pos
@@ -220,18 +222,13 @@ class Hier_Env(gym.Env):
         self.episode += 1
 
         # 获取GPU上的状态
-        outer_state = self.get_outer_state(self.day)
-        inner_state = self.get_inner_state(self.day)
-        stocks_score = self.bull_matrix[self.day,:]
+        outer_state, outer_ssm_hidden = self.get_outer_state(self.day)
+        inner_state, inner_ssm_hidden = self.get_inner_state(self.day)
         self.fines = torch.empty(self.outer_horizon, dtype=torch.float32, device=self.device)
-        score = self.bull_score.iloc[self.day]
         self.step_idx = 0
-        if score >= 0.5:
-            sign = 1
-        else:
-            sign = -1
 
-        return outer_state, inner_state, self.prev_weights, sign, stocks_score
+
+        return outer_state, inner_state, outer_ssm_hidden, inner_ssm_hidden, self.prev_weights
 
     def inner_step(self, action, outer_action):
         """执行动作并返回环境反馈"""
@@ -263,15 +260,11 @@ class Hier_Env(gym.Env):
         self.day += 1
 
         # 5. 获取下一个状态（GPU Tensor）
-        next_outer_state = self.get_outer_state(self.day)
-        next_inner_state = self.get_inner_state(self.day)
-        next_stocks_score = self.bull_matrix[self.day,:]
+        next_outer_state, next_outer_ssm_hidden = self.get_outer_state(self.day)
+        next_inner_state, next_inner_ssm_hidden = self.get_inner_state(self.day)
         # 用于计算夏普率的价格部分
         next_future_T_price = self.odj_price[:, self.day: self.day + self.outer_horizon + 1]
-        if self.bull_score.iloc[self.day] >= 0.5:
-            next_sign = 1
-        else:
-            next_sign = -1
+
         # 用来表示下一个时间步的outer_action, 当开盘价出现时，即可进行交易，outer_action也出现了
         next_outer_action = (self.ratio[:,self.day - 1]*outer_action)/(self.ratio[:,self.day - 1]*outer_action).sum()
         # 记录信息
@@ -284,7 +277,7 @@ class Hier_Env(gym.Env):
             "outer_actions": outer_action,
         }
 
-        return next_future_T_price, next_outer_state, next_inner_state, weights, next_outer_action, future_price_change_ratio, next_sign, next_stocks_score, done, info
+        return next_future_T_price, next_outer_state, next_inner_state, next_outer_ssm_hidden, next_inner_ssm_hidden, weights, next_outer_action, future_price_change_ratio, done, info
 
     def step(self, action, outer_action):
         """执行动作并返回环境反馈"""
@@ -316,22 +309,13 @@ class Hier_Env(gym.Env):
         self.day += 1
 
         # 5. 获取下一个状态（GPU Tensor）
-        next_outer_state = self.get_outer_state(self.day)
-        next_inner_state = self.get_inner_state(self.day)
-        next_stocks_score = self.bull_matrix[self.day,:]
+        next_outer_state, next_outer_ssm_hidden = self.get_outer_state(self.day)
+        next_inner_state, next_inner_ssm_hidden = self.get_inner_state(self.day)
         # 用于计算夏普率的价格部分
         next_future_T_price = self.odj_price[:, self.day: self.day + self.outer_horizon + 1]
-        if self.bull_score.iloc[self.day] >= 0.5:
-            next_sign = 1
-        else:
-            next_sign = -1
+
         # 用来表示下一个时间步的outer_action, 当开盘价出现时，即可进行交易，outer_action也出现了
         next_outer_action = (self.ratio[:,self.day - 1]*outer_action)/(self.ratio[:,self.day - 1]*outer_action).sum()
-        next_inner_score = (next_stocks_score * next_outer_action).sum().item()
-        if next_inner_score > 0.7:
-            next_inner_sign = 1
-        else:
-            next_inner_sign = -1
 
         # 记录信息
         date = self.get_current_date()
@@ -343,7 +327,7 @@ class Hier_Env(gym.Env):
             "outer_actions": outer_action,
         }
 
-        return next_future_T_price, next_outer_state, next_inner_state, weights, next_outer_action, future_price_change_ratio, next_sign, next_inner_sign, next_stocks_score, done, info
+        return next_future_T_price, next_outer_state, next_inner_state, next_outer_ssm_hidden, next_inner_ssm_hidden, weights, next_outer_action, future_price_change_ratio, done, info
 
     def test_step(self, action: torch.Tensor, outer_action: torch.Tensor):
         weights = action.flatten()
@@ -374,22 +358,10 @@ class Hier_Env(gym.Env):
         self.portfolio_value = new_value
         self.prev_weights = weights.clone()
         self.day += 1
-        next_outer_state = self.get_outer_state(self.day)
-        next_inner_state = self.get_inner_state(self.day)
-        next_stocks_score = self.bull_matrix[self.day,:]
-        if self.bull_score.iloc[self.day] >= 0.5:
-            next_sign = 1
-        else:
-            next_sign = -1
-            # 用来表示下一个时间步的outer_action, 当开盘价出现时，即可进行交易，outer_action也出现了
-
+        next_outer_state, next_outer_ssm_hidden = self.get_outer_state(self.day)
+        next_inner_state, next_inner_ssm_hidden = self.get_inner_state(self.day)
         next_outer_action = (self.ratio[:, self.day - 1] * outer_action) / (
                     self.ratio[:, self.day - 1] * outer_action).sum()
-        next_inner_score = (next_stocks_score * next_outer_action).sum().item()
-        if next_inner_score >0.7:
-            next_inner_sign = 1
-        else:
-            next_inner_sign = -1
         info = {
             "portfolio_value": new_value.item(),  # 转标量存储
             "date": date,
@@ -407,7 +379,7 @@ class Hier_Env(gym.Env):
         if done:
             self._terminal_routine()
 
-        return next_outer_state, next_inner_state, weights,next_outer_action, next_sign, next_inner_sign, next_stocks_score, done, info
+        return next_outer_state, next_inner_state, next_outer_ssm_hidden, next_inner_ssm_hidden, weights,next_outer_action, done, info
 
 
     def _terminal_routine(self):

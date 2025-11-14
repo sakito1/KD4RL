@@ -23,6 +23,8 @@ lr_critic = 3e-4 # critic学习率
 lr_alpha = 3e-4 # alpha学习率
 print_interval = 10
 
+
+
 # 关于交易的参数
 min_trade_days = 720 # 最小交易天数
 initial_amount = 1e3 # 初始资金
@@ -46,6 +48,11 @@ outer_horizon = 60
 short_term=10
 # 知识蒸馏的相关参数,输入的未来时间窗口大小
 future_window_size = 10
+
+# 关于SSM进入模型训练的流程
+gmm_K = 2
+use_gmm_in_train = True
+inner_sample_lambda = 0.6
 
 # Baseline
 olmar_window_size=90
@@ -79,18 +86,12 @@ alphastcok = dict(
 model_dict=dict(
 HierAgent = dict(
     model_param = dict(
-        outer_bull_actor = dict(
+        outer_actor = dict(
             hidden_dim1=32,
             hidden_dim2=32,
             in_features=None,
             trade_num=10,  # 每次交易的股票数量
         ),
-        outer_bear_actor = dict(
-                    hidden_dim1=32,
-                    hidden_dim2=32,
-                    in_features=None,
-                    trade_num=4,  # 每次交易的股票数量
-                ),
         inner_actor = dict(
             num_pool=53,
             num_nodes=10,
@@ -115,7 +116,7 @@ HierAgent = dict(
 # 输入env的数据参数，包括数据来源，特征，投资组合股票
 dataset = dict(
     type = "PortfolioManagementDataset",
-    data_path="Dataset/沪深数据/feature_abk_abk",
+    data_path="Dataset/沪深数据/feature_gmm",
     raw_path="Dataset/沪深数据/raw",
     market_path="占位符",
     stocks_path ="utils/SH_pool.txt",

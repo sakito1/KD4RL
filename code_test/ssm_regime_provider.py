@@ -6,8 +6,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-# Reuse your SSM utilities from test.py
-from test import (
+# Reuse your SSM utilities from SSM_model.py
+from SSM_model import (
     SwitchingSSM,
     causal_rolling_normalize,
     infer_online_gamma_asset,

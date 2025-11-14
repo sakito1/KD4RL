@@ -2,7 +2,7 @@ import torch
 import pandas as pd
 import os
 import numpy as np
-from test import *  # 假设模型代码保存在 test.py 文件中
+from SSM_model import *  # 假设模型代码保存在 SSM_model.py 文件中
 
 def main():
     # 在这里直接设置所有的参数

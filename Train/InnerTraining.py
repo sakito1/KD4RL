@@ -15,8 +15,8 @@ import matplotlib.pyplot as plt
 import argparse
 import pandas as pd
 import sys
-
 import re
+
 
 class InnerTraining:
     def __init__(self, cun_path, logger):
@@ -66,7 +66,6 @@ class InnerTraining:
 
         return parser.parse_args()
 
-
     def _setup_defaults(self):
         """设置默认参数"""
         self.args.outer_batch_size = config.outer_batch_size
@@ -98,7 +97,7 @@ class InnerTraining:
         except OSError as e:
             self.logger.info(f"创建目录失败: {e}")
 
-    def create_agent(self,action_dim: int, agent_type:str, feature_extractor:str):
+    def create_agent(self, action_dim: int, agent_type: str, feature_extractor: str):
         """创建智能体"""
         agents = {
             'HierAgent': HierAgent,
@@ -119,17 +118,26 @@ class InnerTraining:
             end_date=end_date,
             cun_file=self.dir_path,
             logger=self.logger,
-            window_size = self.T
+            window_size=self.T
         )
 
-    def run_train(self,outer_model_path):
-        """训练模式运行 (Outer: Frozen, Inner: SAC)"""
+    # ===================== Inner 训练：outer/inner 都不按 sign 分支 =====================
+
+    def run_train(self, outer_model_path):
+        """
+        训练模式运行:
+        - Outer: 预训练 + 冻结，只负责给 outer_action（统一接口，不按 sign 分支）
+        - Inner: 单一 inner actor，不分 bull / bear
+        """
         reward_history = []
         value_history = []
         steps_history = []
-        self.logger.info(f"开始训练内层模型，共{self.args.inner_train_episodes}轮 (Outer: Frozen, Inner: SAC)")
+        self.logger.info(
+            f"开始训练内层模型，共{self.args.inner_train_episodes}轮 "
+            f"(Outer: Frozen, Inner: Single Actor, Outer 也不按 sign 选择)"
+        )
 
-        # --- 关键步骤：加载并冻结外层模型 ---
+        # --- 加载并冻结外层模型 ---
         if outer_model_path and os.path.exists(outer_model_path):
             self.agent.load_outer_models(outer_model_path)
         else:
@@ -138,69 +146,102 @@ class InnerTraining:
 
         for ep in range(self.args.inner_train_episodes):
             batch_len = self.env._shuffle()
-            batch_pbar = tqdm(range(batch_len), desc=f"Epi{ep + 1}/{self.args.inner_train_episodes}", leave=False)
-            up = 0 
+            batch_pbar = tqdm(
+                range(batch_len),
+                desc=f"Epi{ep + 1}/{self.args.inner_train_episodes}",
+                leave=False
+            )
 
             for i in batch_pbar:
                 sign = None
                 continue_step = 0
-                step = 0 
+                step = 0
                 outer_prices, outer_state, inner_state, prev_weight, sign, stocks_score = self.env.reset()
                 total_reward = 0.0
                 done = False
                 outer_action = None
-                up += 1
 
                 while not done:
+                    # ---------- 第一次 outer 决策 ----------
                     if outer_action is None:
-                        # --- 外层决策（无梯度）---
+                        # 外层决策（无梯度，不再按 sign 分支）
                         with torch.no_grad():
-                            if sign == 1:
-                                outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score, deterministic=False)
-                            else:
-                                outer_action, _ = self.agent.select_bear_outer_action(outer_state, stocks_score, deterministic=False)
-                            # 由于筛选机制，因此外层初始一定都是处于上涨阶段的股票
-                            action = self.agent.select_bull_inner_action(inner_state, outer_action, prev_weight, deterministic=False)
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(action, outer_action)
-                            self.agent.store_bull_inner_transition(inner_state, outer_action, prev_weight, action, reward, next_inner_state,next_outer_action, done)
+                            outer_action, _ = self.agent.select_outer_action(
+                                outer_state, stocks_score, deterministic=False
+                            )
+
+                        # 单一 inner actor
+                        action = self.agent.select_inner_action(
+                            inner_state, outer_action, prev_weight, deterministic=False
+                        )
+
+                        (next_outer_prices,
+                         next_outer_state,
+                         next_inner_state,
+                         next_prev_weight,
+                         next_outer_action,
+                         reward,
+                         next_sign,
+                         next_inner_sign,
+                         next_stocks_score,
+                         done,
+                         info) = self.env.step(action, outer_action)
+
+                        # 单一 inner buffer
+                        self.agent.store_inner_transition(
+                            inner_state, outer_action, prev_weight,
+                            action, reward, next_inner_state, next_outer_action, done
+                        )
 
                         realtime_outer_action = next_outer_action
                         step += 1
 
                     else:
-                        # --- 内层决策与环境交互 ---
-                        if next_inner_sign == 1:
-                            action = self.agent.select_bull_inner_action(inner_state, realtime_outer_action, prev_weight, deterministic=False)
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(action, realtime_outer_action)
-                            self.agent.store_bull_inner_transition(inner_state, realtime_outer_action, prev_weight, action, reward, next_inner_state, next_outer_action, done)
-                        else:
-                            action = self.agent.select_bear_inner_action(inner_state, realtime_outer_action, prev_weight, deterministic=False)
-                            next_outer_prices, next_outer_state, next_inner_state, next_prev_weight, next_outer_action, reward, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.step(action, realtime_outer_action)
-                            self.agent.store_bear_inner_transition(inner_state, realtime_outer_action, prev_weight, action, reward, next_inner_state,next_outer_action, done)
-                        
+                        # ---------- 后续 inner 决策 ----------
+                        action = self.agent.select_inner_action(
+                            inner_state, realtime_outer_action, prev_weight, deterministic=False
+                        )
+
+                        (next_outer_prices,
+                         next_outer_state,
+                         next_inner_state,
+                         next_prev_weight,
+                         next_outer_action,
+                         reward,
+                         next_sign,
+                         next_inner_sign,
+                         next_stocks_score,
+                         done,
+                         info) = self.env.step(action, realtime_outer_action)
+
+                        self.agent.store_inner_transition(
+                            inner_state, realtime_outer_action, prev_weight,
+                            action, reward, next_inner_state, next_outer_action, done
+                        )
+
                         realtime_outer_action = next_outer_action
                         step += 1
 
                     total_reward += reward.item()
                     inner_state, prev_weight = next_inner_state, next_prev_weight
 
+                    # ---------- outer horizon 或 牛熊反转：只重置 outer_action，不更新 outer ----------
                     if step == self.T or (sign * next_sign == -1):
                         outer_state = next_outer_state
                         stocks_score = next_stocks_score
                         sign = next_sign
                         step = 0
-                        # --- 外层决策（无梯度）---
+                        # 外层决策（无梯度，不按 sign）
                         with torch.no_grad():
-                            if sign == 1:
-                                realtime_outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score, deterministic=False)
-                            else:
-                                realtime_outer_action, _ = self.agent.select_bear_outer_action(outer_state, stocks_score, deterministic=False)
+                            realtime_outer_action, _ = self.agent.select_outer_action(
+                                outer_state, stocks_score, deterministic=False
+                            )
                         outer_action = realtime_outer_action
+
                     continue_step += 1
 
-                # --- 关键修改：只更新内层模型 ---
-                self.agent.bull_inner_update()
-                self.agent.bear_inner_update()
+                # --- 只更新单一 inner 模型 ---
+                self.agent.inner_update()
 
                 # --- Logging and history ---
                 reward_history.append(total_reward)
@@ -229,11 +270,16 @@ class InnerTraining:
             self.agent.save_model(model_path)
             self.logger.info(f"模型已保存到: {model_path}")
 
+        # --- 画训练过程的曲线 ---
         pic_path = os.path.join(self.dir_path, 'training_history.png')
         window_size = config.days
-        smoothed_value_history = np.convolve(value_history, np.ones(window_size)/window_size, mode='valid')
+        smoothed_value_history = np.convolve(
+            value_history, np.ones(window_size) / window_size, mode='valid'
+        )
         smoothed_epi = list(range(window_size, len(value_history) + 1))
-        smoothed_reward_history = np.convolve(reward_history, np.ones(window_size) / window_size,mode = 'valid')
+        smoothed_reward_history = np.convolve(
+            reward_history, np.ones(window_size) / window_size, mode='valid'
+        )
         smoothed_epi_reward = list(range(window_size, len(reward_history) + 1))
 
         plt.figure(figsize=(18, 6))
@@ -251,85 +297,90 @@ class InnerTraining:
         plt.savefig(pic_path)
         plt.close()
 
+    # ===================== Inner 测试：outer/inner 都不按 sign 分支 =====================
+
     def run_test(self):
-        """测试模式运行（关键修改：Tensor 转标量存储，避免 numpy 兼容问题）"""
-        portfolio_values = []  # 存储每轮最终组合价值（标量）
-        returns = []          # 存储每轮收益率（标量）
-        # sharpes = []          # 存储每轮夏普比率（标量）
+        """测试模式运行（单一 inner actor + 单一 outer 接口）"""
+        portfolio_values = []
+        returns = []
         raw_folder = config.dataset['data_path']
         self.logger.info(f"开始测试，共{self.args.test_episodes}轮（GPU 模式）")
 
         for ep in range(self.args.test_episodes):
-            # 1. 环境重置：返回 GPU Tensor（outer_state, inner_state, prev_weight）
             outer_state, inner_state, prev_weight, sign, stocks_score = self.env.test_reset()
             done = False
-            episode_values = [self.env.initial_amount]  # 初始值是标量
+            episode_values = [self.env.initial_amount]
             outer_action = None
             step = 0
 
-            with torch.no_grad():  # 测试阶段禁用梯度计算（GPU 加速）
+            with torch.no_grad():
                 while not done:
-                    # 说明从t=0开始运行
+                    # ---------- 第一次 outer 决策 ----------
                     if outer_action is None:
-                        if sign == 1:  # 针对不同市场，选择不同的投资标的，熊市选股更严格，数量更少，希望通过股票间价差规避市场下行风险
-                            # 说明进入一个新窗口，需要更新outer_action，也就是说最多持续self.T步，之后还会因为市场切换，出现action调整
-                            outer_action, _ = self.agent.select_bull_outer_action(outer_state, stocks_score,
-                                                                                             deterministic=True)
-                            # --- Inner action selection (with exploration) ---
-                            action = self.agent.select_bull_inner_action(
-                                inner_state, outer_action, prev_weight, deterministic=True
-                            )
+                        outer_action, _ = self.agent.select_outer_action(
+                            outer_state, stocks_score, deterministic=True
+                        )
 
-                            next_outer_state, next_inner_state, next_prev_weight,next_outer_action, next_sign, next_inner_sign, next_stocks_score, done, info = self.env.test_step(
-                                action, outer_action)
-                            realtime_outer_action = next_outer_action
+                        action = self.agent.select_inner_action(
+                            inner_state, outer_action, prev_weight, deterministic=True
+                        )
 
+                        (next_outer_state,
+                         next_inner_state,
+                         next_prev_weight,
+                         next_outer_action,
+                         next_sign,
+                         next_inner_sign,
+                         next_stocks_score,
+                         done,
+                         info) = self.env.test_step(action, outer_action)
+
+                        realtime_outer_action = next_outer_action
                         step += 1
 
                     else:
-                        if next_inner_sign == 1:
-                            action = self.agent.select_bull_inner_action(
-                                inner_state, realtime_outer_action, prev_weight, deterministic=True
-                            )
-                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign,next_inner_sign,next_stocks_score, done, info = self.env.test_step(
-                                action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
-                        else:
-                            action = self.agent.select_bear_inner_action(
-                                inner_state, realtime_outer_action, prev_weight, deterministic=True
-                            )
-                            next_outer_state, next_inner_state, next_prev_weight, next_outer_action, next_sign,next_inner_sign,next_stocks_score, done, info = self.env.test_step(
-                                action, realtime_outer_action)
-                            realtime_outer_action = next_outer_action
+                        # ---------- 后续 inner 决策 ----------
+                        action = self.agent.select_inner_action(
+                            inner_state, realtime_outer_action, prev_weight, deterministic=True
+                        )
+
+                        (next_outer_state,
+                         next_inner_state,
+                         next_prev_weight,
+                         next_outer_action,
+                         next_sign,
+                         next_inner_sign,
+                         next_stocks_score,
+                         done,
+                         info) = self.env.test_step(action, realtime_outer_action)
+
+                        realtime_outer_action = next_outer_action
                         step += 1
 
                     inner_state, prev_weight = next_inner_state, next_prev_weight
 
-                    # 超过最大投资时间步，或者出现了牛熊反转
+                    # outer horizon 或 牛熊反转：只在这里用 sign 判一下是否重置
                     if step == self.T or (sign * next_sign == -1):
-                        # Prepare for next outer step
                         outer_state = next_outer_state
                         sign = next_sign
                         stocks_score = next_stocks_score
                         step = 0
-                        if sign == 1:
-                            realtime_outer_action, _ = self.agent.select_bull_outer_action(outer_state,stocks_score,
-                                                                                                      deterministic=True)
-                        else:
-                            realtime_outer_action, _ = self.agent.select_bear_outer_action(outer_state,stocks_score,
-                                                                                                      deterministic=True)
+                        realtime_outer_action, _ = self.agent.select_outer_action(
+                            outer_state, stocks_score, deterministic=True
+                        )
                         outer_action = realtime_outer_action
-                    # 4. 记录每轮结果（均为标量）
+
                     episode_values.append(info['portfolio_value'])
+
             portfolio_values.append(episode_values[-1])
-            returns.append((episode_values[-1] / self.env.initial_amount) - 1)  # 收益率计算（标量）
+            returns.append((episode_values[-1] / self.env.initial_amount) - 1)
             self.logger.info(
                 f"Test Episode {ep + 1}/{self.args.test_episodes} | "
                 f"Final Value: {episode_values[-1]:.2f} | "
                 f"Return: {returns[-1]:.2%}"
             )
 
-        # 6. 绘图（依赖 numpy 标量列表，无修改）
+        # 绘图
         with open(config.dataset['stocks_path']) as f:
             stocks = [s.strip() for s in f]
         prices_df, adj_df = load_prices(raw_folder, stocks)
@@ -352,7 +403,8 @@ class InnerTraining:
         action_path = os.path.join(self.dir_path, 'actions')
         if not os.path.exists(action_path):
             os.makedirs(action_path)
-        model_path = os.path.join(self.dir_path, 'portfolio_model-4.pth')
+
+        # ===== 如需重新训练 inner，把下面注释解除 =====
         # self.args.mode = 'train'
         # self.env = self.create_env(
         #     'train',
@@ -360,10 +412,12 @@ class InnerTraining:
         #     config.train_end_date,
         # )
         # action_dim = self.env.action_dim
-        #
         # self.agent = self.create_agent(action_dim, self.args.agent_type, self.args.feature_extractor)
-        # self.run_train(model_path)
+        # outer_model_path = os.path.join(self.dir_path, 'portfolio_model-4.pth')
+        #
+        # self.run_train(outer_model_path)
 
+        # ===== 测试 =====
         self.args.mode = 'test'
         self.env = self.create_env(
             'test',

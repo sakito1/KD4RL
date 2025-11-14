@@ -79,22 +79,16 @@ alphastcok = dict(
 model_dict=dict(
 HierAgent = dict(
     model_param = dict(
-        outer_bull_actor = dict(
+        outer_actor = dict(
             hidden_dim1=32,
             hidden_dim2=32,
             in_features=None,
             trade_num=10,  # 每次交易的股票数量
         ),
-        outer_bear_actor = dict(
-                    hidden_dim1=32,
-                    hidden_dim2=32,
-                    in_features=None,
-                    trade_num=4,  # 每次交易的股票数量
-                ),
         inner_actor = dict(
             num_pool=53,
             num_nodes=10,
-            max_boundary=1.0,
+            max_boundary=0.3,
             trade_num=2,  # 每次分别买卖的股票数量
             in_features=None,
             hidden_dim=32,
@@ -115,7 +109,7 @@ HierAgent = dict(
 # 输入env的数据参数，包括数据来源，特征，投资组合股票
 dataset = dict(
     type = "PortfolioManagementDataset",
-    data_path="Dataset/沪深数据/feature_abk_abk",
+    data_path="Dataset/沪深数据/feature_gmm",
     raw_path="Dataset/沪深数据/raw",
     market_path="占位符",
     stocks_path ="utils/SH_pool.txt",

@@ -1,6 +1,47 @@
 import os
 import pandas as pd
 import numpy as np
+import torch
+
+def Datamatrix_ssm_hidden(hidden_dir, stocks, all_dates):
+    """
+    把每只股票保存好的 SSM hidden (T_i, H_ssm) + date_idx
+    对齐到统一 all_dates 时间轴：
+
+        返回 hidden_tensor: (N, T_all, H_ssm)
+
+    对齐规则：
+        - all_dates 来自 process_files 的 common_dates
+        - 每只股票的 date_idx 用 reindex(all_dates) 方式对齐，缺失日期用 0 填充
+    """
+    all_dates = pd.to_datetime(all_dates)
+    T_all = len(all_dates)
+
+    hidden_frames = []
+    H_ssm = None
+
+    for code in stocks:
+        path = os.path.join(hidden_dir, f"{code}_ssm_hidden.pt")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"[SSM] hidden file not found: {path}")
+
+        ck = torch.load(path, map_location="cpu")
+        h = ck["h"].cpu().numpy()              # (T_i, H)
+        date_idx = pd.to_datetime(ck["date_idx"])  # (T_i,)
+
+        if H_ssm is None:
+            H_ssm = h.shape[1]
+        else:
+            assert h.shape[1] == H_ssm, f"[SSM] {code} 的 h_dim={h.shape[1]} 与其他资产不一致"
+
+        # 用日期做 index，然后 reindex 到 all_dates（关键：保证时间对齐）
+        h_df = pd.DataFrame(h, index=date_idx)      # index: 日期
+        h_df = h_df.reindex(all_dates).fillna(0.0)  # (T_all, H_ssm)
+
+        hidden_frames.append(h_df.values)           # (T_all, H_ssm)
+
+    hidden_tensor = np.stack(hidden_frames, axis=0).astype(np.float32)  # (N, T_all, H_ssm)
+    return hidden_tensor
 
 # 以下代码获取每个资产的时序，及每个时间步的特征
 def process_files(file_paths,stocks,feature_cols,dates):
@@ -64,7 +105,18 @@ def process_files(file_paths,stocks,feature_cols,dates):
     data_tensor = np.stack(aligned_data,  axis=0).transpose(0, 2, 1)
     prices = np.stack(aligned_prices, axis=0).transpose(0, 2, 1)
     days = np.stack(aligned_days, axis=0).transpose(0, 2, 1)
-    return data_tensor, None, common_dates, id_to_stocks, stocks_to_id, prices, days
+
+    # ---------- 这里新增：对齐 SSM hidden ----------
+    if file_paths is not None:
+        ssm_hidden = Datamatrix_ssm_hidden(
+            hidden_dir=file_paths,
+            stocks=stocks,
+            all_dates=common_dates
+        )  # (N, T, H_ssm)
+    else:
+        ssm_hidden = None
+
+    return data_tensor, ssm_hidden, common_dates, id_to_stocks, stocks_to_id, prices, days
 
 def Datamatrix_adjclose(file_paths,stocks,start_date,end_date):
     price_frames=[]
