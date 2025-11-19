@@ -121,13 +121,14 @@ class ReplayBuffer_inner(ReplayBuffer):
         super().__init__(capacity)  # 复用父类 deque 初始化
         self.device = device
 
-    def store(self, inner_state, outer_action, prev_weight,  future_ratio):
+    def store(self, inner_state, inner_ssm_input, outer_action, prev_weight,  future_ratio):
         """
         关键优化3：彻底删除 numpy 转换（astype(np.float32)）
         输入参数均为 GPU Tensor，直接存储即可，避免 GPU→CPU→numpy→CPU Tensor→GPU 的冗余迁移
         """
         self.buffer.append({
             'inner_state': inner_state.cpu().numpy(),  # 形状：(num_stocks, num_feats)（inner_window 已压缩）
+            'inner_ssm_input': inner_ssm_input.cpu().numpy(),  # 形状：(num_stocks, inner_window, x_dim)
             'outer_action': outer_action.cpu().numpy(),  # 与 outer buffer 中的 outer_action 一致
             'prev_weight': prev_weight.cpu().numpy(),  # 形状：(num_stocks,)（上一步权重）
             'future_ratio': future_ratio.cpu().numpy(),  # 形状：(num_stocks,)（未来收益率）
@@ -143,6 +144,8 @@ class ReplayBuffer_inner(ReplayBuffer):
         # 批量提取并 stack，所有操作均在 GPU 上完成
         # inner_state 形状：(batch_size, num_stocks, num_feats)
         inner_states = torch.tensor(np.stack([x['inner_state'] for x in batch],axis = 0), dtype=torch.float32, device=self.device)
+        # inner_ssm_input 形状：(batch_size, num_stocks, inner_window, x_dim)
+        inner_ssm_inputs = torch.tensor(np.stack([x['inner_ssm_input'] for x in batch],axis = 0), dtype=torch.float32, device=self.device)
         # prev_weight 形状：(batch_size, num_stocks)
         prev_weights = torch.tensor(np.stack([x['prev_weight'] for x in batch],axis = 0), dtype=torch.float32, device=self.device)
         # action 形状：(batch_size, num_stocks)
@@ -153,6 +156,7 @@ class ReplayBuffer_inner(ReplayBuffer):
         # 容错：确保设备一致性
         return (
             inner_states,
+            inner_ssm_inputs,
             outer_actions,
             prev_weights,
             future_ratios

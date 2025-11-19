@@ -66,10 +66,11 @@ class Hier_Env(gym.Env):
         # 从数据集中获取股票信息
         self.stocks = stocks  # 股票列表
         # 加载关键数据，返回array格式的数据
-        data_tensor, self.ssm_hidden, self.all_dates, _, _, prices, days_feature = process_files(self.dataset['data_path'], self.stocks,self.features_name, self.temporals_name)
+        data_tensor, self.ssm_hidden, ssm_tensor, self.all_dates, _, _, prices, days_feature = process_files(self.dataset['data_path'], self.stocks,self.features_name, self.temporals_name)
         # numpy -> GPU Tensor（float32，减少显存占用）
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         prices = torch.tensor(prices, dtype=torch.float32, device=self.device)
+        ssm_tensor = torch.tensor(ssm_tensor, dtype=torch.float32, device=self.device)
 
         assert data_tensor.shape[0] == days_feature.shape[0], "资产数量不一致"
         assert data_tensor.shape[1] == days_feature.shape[1], "天数不一致"
@@ -99,6 +100,7 @@ class Hier_Env(gym.Env):
         self.episode = 0
         self.features = torch.tensor(self.features, dtype=torch.float32, device=self.device)
         self.ssm_hidden = torch.tensor(self.ssm_hidden, dtype=torch.float32, device=self.device)
+        # ssm_tensor = torch.tensor(ssm_tensor, dtype=torch.float32, device=self.device)
         # === 预计算所有外层窗口的均值和方差 ===
         num_stocks, total_days, num_feats = self.features.shape
         # 初始化GPU上的均值/方差Tensor（替代np.zeros）
@@ -121,13 +123,19 @@ class Hier_Env(gym.Env):
 
         #SSM相关参数
         self.use_gmm_in_train = (self.mode == "train") and getattr(config,"use_gmm_in_train")
-        self.gmm_K = getattr(config, "gmm_K", 3)
+        self.gmm_K = getattr(config, "gmm_K", 2)
         self.gmm_sigma_floor = getattr(config, "gmm_sigma_floor", 1e-4)
-        self.pi = None  # (T, N, K)
-        self.mu = None  # (T, N, K)
-        self.sigma = None  # (T, N, K)
+        self.pi_1 = ssm_tensor[:,:,0]  # (T, N, K)
+        self.mu_1 = ssm_tensor[:,:,1]  # (T, N, K)
+        self.sigma_1 = ssm_tensor[:,:,2]  # (T, N, K)
+        self.pi_2 = ssm_tensor[:,:,3]  # (T, N, K)
+        self.mu_2 = ssm_tensor[:,:,4]  # (T, N, K)
+        self.sigma_2 = ssm_tensor[:,:,5]  # (T, N, K)
+        # === 新增：GMM 与真实收益混合的权重 λ ===
+        # r_mix = λ * r_gmm + (1-λ) * r_real
+        self.gmm_mix_lambda = getattr(config, "gmm_mix_lambda", 0.5)
 
-        if self.use_gmm_in_train and (self.pi is None):
+        if self.use_gmm_in_train and (self.pi_1 is None):
             if self.logger:
                 self.logger.warning("[GMM] 未能读取混合分布参数，训练期回退为真实收益。")
             self.use_gmm_in_train = False
@@ -163,6 +171,61 @@ class Hier_Env(gym.Env):
     def get_current_date(self):
         """获取action决策的日期"""
         return self.all_dates[self.day]
+
+    def sample_gmm_returns(self, day_idx: int, mix_with_real: bool = True) -> torch.Tensor:
+        """
+        按照 day_idx 调用，用 GMM 参数为每只资产抽样“收益率对应的价格比”，
+        并与真实 ratio 对齐：self.ratio[:, day_idx]。
+
+        返回:
+            returns: [N_assets]，表示价格比 r = p_{t+1}/p_t
+                    （简单收益率 = returns - 1）
+        """
+        device = self.device
+
+        # 如果没开 GMM 或参数无效，直接用真实收益率
+        if (not self.use_gmm_in_train) or (self.pi_1 is None):
+            return self.ratio[:, day_idx]  # [N] torch.Tensor
+
+        assert 0 <= day_idx < self.ratio.shape[1], \
+            f"day_idx={day_idx} 超出 ratio 范围 [0, {self.ratio.shape[1] - 1}]"
+
+        N = self.num_stocks
+
+        # ===== 1. 直接从 GPU Tensor 里取出当日的 GMM 参数（[N]） =====
+        pi1 = self.pi_1[:, day_idx]  # [N]
+        mu1 = self.mu_1[:, day_idx]
+        sigma1 = self.sigma_1[:, day_idx]
+
+        pi2 = self.pi_2[:, day_idx]
+        mu2 = self.mu_2[:, day_idx]
+        sigma2 = self.sigma_2[:, day_idx]
+
+        # ===== 2. 对每个资产随机选择一个分量（硬采样） =====
+        u = torch.rand(N, device=device)  # [N]
+        use1 = (u < pi1).float()  # [N]，1 表示用分量1
+        use2 = 1.0 - use1
+
+        # ===== 3. 在对数收益空间采样 y = log(r) =====
+        eps1 = torch.randn(N, device=device)
+        eps2 = torch.randn(N, device=device)
+
+        y1 = mu1 + sigma1 * eps1
+        y2 = mu2 + sigma2 * eps2
+
+        y_gmm = use1 * y1 + use2 * y2  # [N]
+
+        # ===== 4. 转换为价格比 r = exp(y) =====
+        r_gmm = torch.exp(y_gmm)  # [N]，torch.Tensor (GPU)
+
+        # ===== 5. 与真实收益率混合（仍然保持 Tensor） =====
+        if mix_with_real:
+            lam = float(max(0.0, min(1.0, self.gmm_mix_lambda)))
+            r_real = self.ratio[:, day_idx]  # [N] Tensor，已在 GPU
+            r_mix = lam * r_gmm + (1.0 - lam) * r_real
+            return r_mix
+        else:
+            return r_gmm
 
     def get_outer_state(self, t=None):
         # slef.step表示决策时间
@@ -251,7 +314,8 @@ class Hier_Env(gym.Env):
 
         # === 奖励计算修改 ===
         # 计算内、外层动作在未来一天产生的对数收益
-        future_price_change_ratio = self.ratio[:, self.day]
+        # future_price_change_ratio = self.ratio[:, self.day]
+        future_price_change_ratio = self.sample_gmm_returns(day_idx=self.day, mix_with_real=True)
         self.step_idx += 1
 
         # 更新状态
@@ -299,8 +363,18 @@ class Hier_Env(gym.Env):
 
         # === 奖励计算修改 ===
         # 计算内、外层动作在未来一天产生的对数收益
-        future_price_change_ratio = self.ratio[:, self.day]
+        # future_price_change_ratio = self.ratio[:, self.day]
+        future_price_change_ratio = self.sample_gmm_returns(day_idx=self.day, mix_with_real=True)
         self.step_idx += 1
+        # === 真实收益差（只用于探索 / 记录，不参与梯度） ===
+        # 真实价格比：从 day -> day+1
+        real_ratio = self.ratio[:, self.day]  # [N]
+
+        log_return_inner = torch.log(torch.sum(real_ratio * weights.detach()) + 1e-8)  # (B,)
+        log_return_outer = torch.log(torch.sum(real_ratio * outer_action.detach()) + 1e-8)  # (B,)
+
+        # 3. 相对收益提升：log R_inner - log R_outer
+        reward = log_return_inner - log_return_outer  # (B,)
 
         # 更新状态
         self.portfolio_value = new_value
@@ -327,7 +401,7 @@ class Hier_Env(gym.Env):
             "outer_actions": outer_action,
         }
 
-        return next_future_T_price, next_outer_state, next_inner_state, next_outer_ssm_hidden, next_inner_ssm_hidden, weights, next_outer_action, future_price_change_ratio, done, info
+        return next_future_T_price, next_outer_state, next_inner_state, next_outer_ssm_hidden, next_inner_ssm_hidden, weights, next_outer_action, future_price_change_ratio, reward, done, info
 
     def test_step(self, action: torch.Tensor, outer_action: torch.Tensor):
         weights = action.flatten()

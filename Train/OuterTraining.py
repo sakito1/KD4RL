@@ -60,6 +60,14 @@ class OuterTraining:
         sum_r2 = torch.zeros(1, device=device)
         n_steps = 0
 
+        # ===== 额外：等权 BH 策略的在线统计 =====
+        num_assets = ratio_all.shape[0]
+        # 等权初始权重
+        w_bh = torch.ones(num_assets, device=device) / num_assets
+        bh_sum_r = torch.zeros(1, device=device)
+        bh_sum_r2 = torch.zeros(1, device=device)
+        bh_steps = 0
+
         # ===== 第一次 outer_action =====
         day0 = start_day
         outer_state, outer_ssm_hidden = env.get_outer_state(t=day0)
@@ -116,13 +124,34 @@ class OuterTraining:
             pv = pv * net_factor
             pv_peak = torch.maximum(pv_peak, pv)
 
+            # ================= 等权 BH 策略轨迹 =================
+            # 等权 BH：在 start_day 等权买入，之后只被动跟随价格漂移（无交易成本，无再平衡触发）
+            gross_factor_bh = torch.sum(w_bh * r_t)  # 标量（不含梯度）
+            w_bh_after = w_bh * r_t
+            w_bh_after = w_bh_after / (w_bh_after.sum() + 1e-12)
+            w_bh = w_bh_after  # 持续 buy-and-hold 漂移
+
+            ret_bh_t = gross_factor_bh - 1.0  # scalar，常数图
+            bh_sum_r = bh_sum_r + ret_bh_t
+            bh_sum_r2 = bh_sum_r2 + ret_bh_t * ret_bh_t
+            bh_steps += 1
+
         # ===== 结束，计算 Sharpe =====
         mean = sum_r / n_steps
         var = (sum_r2 / n_steps) - mean * mean
         std = torch.sqrt(var.clamp_min(1e-8))
         sharpe = mean / std * torch.sqrt(torch.tensor(252.0, device=device))
+
+        # ===== 结束，计算 等权 BH Sharpe =====
+        bh_mean = bh_sum_r / bh_steps
+        bh_var = (bh_sum_r2 / bh_steps) - bh_mean * bh_mean
+        bh_std = torch.sqrt(bh_var.clamp_min(1e-8))
+        sharpe_bh = bh_mean / bh_std * torch.sqrt(torch.tensor(252.0, device=device))
+
+        # ===== 返回 RL 超额 Sharpe（相对等权 BH） =====
+        sharpe_excess = sharpe - sharpe_bh
         # 保证返回的是标量 tensor
-        return sharpe.squeeze()
+        return sharpe_excess.squeeze()
 
     # ===================== 训练主循环（outer only） =====================
 
@@ -247,13 +276,18 @@ class OuterTraining:
     def backtest_outer_like_hier_test(
             self,
             model_path: str,
-            mdd_thresh: float = 0.10,
+            mdd_thresh: float = 0.10,           # segment MDD 阈值
             max_hold: int = 60,
+            global_mdd_thresh: float = 0.20,    # global MDD 阈值
             save_dir: str = "./runs_outer_backtest_test",
     ):
+        """
+        outer-only 回测：
+        - 按照「segment MDD + global MDD + 持仓天数」触发调仓
+        """
         os.makedirs(save_dir, exist_ok=True)
 
-        # 1. 构造测试环境（和 HierTrain 中 test 模式一致）
+        # 1. 构造测试环境
         env = Hier_Env(
             mode="test",
             start_date=config.test_start_date,
@@ -274,33 +308,32 @@ class OuterTraining:
         agent.outer_actor.eval()
         self.logger.info(f"[OuterBacktest] 已加载模型: {model_path}")
 
-        # 3. 取全局 ratio，结合 env.start_pos / env.end_pos 确定 test 时间范围
+        # 3. ratio 范围
         ratio_all: torch.Tensor = env.ratio.to(self.device)  # [N, T_total-1]
-        # reset 的时候会有 self.day = self.start_pos，这里直接用 start_pos
         start_idx = getattr(env, "start_pos", 0)
-        # end_pos 设为“最后一个 test 内的日索引的下一位”，for-day 循环到 end_pos-1
-        end_idx = getattr(env, "end_pos", ratio_all.shape[1])  # 右开区间
+        end_idx = getattr(env, "end_pos", ratio_all.shape[1])
         last_ratio_idx = end_idx - 1
 
         num_assets = ratio_all.shape[0]
         self.logger.info(
             f"[OuterBacktest] 资产数={num_assets}, "
-            f"测试 ratio 范围=[{start_idx}, {last_ratio_idx}] (共 {last_ratio_idx - start_idx + 1} 步)"
+            f"测试 ratio 范围=[{start_idx}, {last_ratio_idx}] "
+            f"(共 {last_ratio_idx - start_idx + 1} 步)"
         )
 
         tc = env.transaction_cost_pct
         initial_amount = torch.tensor(float(env.initial_amount), device=self.device)
 
-        # 4. 初始化净值 / 回撤状态
-        pv = initial_amount.clone()  # 当前组合价值
-        pv_peak = pv.clone()  # 全局最高净值（和你训练 simulate_one_episode 的写法保持一致）
+        # 4. 初始化净值 & 回撤
+        pv = initial_amount.clone()
+        pv_peak_seg = pv.clone()          # 当前持仓周期内最高净值
+        pv_peak_global = pv.clone()       # 整个测试期最高净值
         hold_len = torch.zeros(1, dtype=torch.long, device=self.device)
 
         daily_returns: List[float] = []
         pv_path: List[float] = [float(pv.item())]
 
-        # 5. reset 一次，让 env.day = env.start_pos，并从 start_pos 取得 outer_state
-        #    注意：这里只用 outer_state / outer_ssm_hidden，不走 env.test_step
+        # 5. 初始 outer_action
         with torch.no_grad():
             outer_state, outer_ssm_hidden = env.get_outer_state(t=start_idx)
             outer_state_b = outer_state.unsqueeze(0).to(self.device)
@@ -309,30 +342,34 @@ class OuterTraining:
             w_real = agent.outer_actor(outer_state_b, outer_ssm_hidden_b).squeeze(0)
             w_real = w_real / (w_real.sum() + 1e-12)
 
-        # 6. 主循环：按照 ratio 的时间索引从 start_idx 一直跑到 last_ratio_idx
+        # 6. 主循环
         with torch.no_grad():
             pbar = tqdm(range(start_idx, last_ratio_idx + 1),
                         desc="[OuterBacktest] test", ncols=100)
             for day in pbar:
-                r_t = ratio_all[:, day]  # [N]，从 day -> day+1 的价格因子
+                r_t = ratio_all[:, day]  # [N]
 
-                # --- (1) 价格被动漂移（不收手续费） ---
+                # ---------- 1) 价格漂移 ----------
                 gross_factor = torch.sum(w_real * r_t)
                 w_after = w_real * r_t
                 w_after = w_after / (w_after.sum() + 1e-12)
 
-                # --- (2) 按“训练版逻辑”计算回撤（全局 MDD，不在调仓时重置 pv_peak） ---
+                # 用 pv_temp 先计算当日后的净值，便于回撤计算
                 pv_temp = pv * gross_factor.clamp_min(1e-8)
-                pv_peak = torch.maximum(pv_peak, pv_temp)
-                mdd = 1.0 - pv_temp / pv_peak
+
+                # 更新 segment & global peak
+                pv_peak_seg = torch.maximum(pv_peak_seg, pv_temp)
+                pv_peak_global = torch.maximum(pv_peak_global, pv_temp)
+
+                mdd_seg = 1.0 - pv_temp / pv_peak_seg
+                mdd_global = 1.0 - pv_temp / pv_peak_global
 
                 hold_len += 1
 
-                # 是否要在“今天收盘后、下一天开盘前”调仓
+                # 是否调仓
                 if day < last_ratio_idx:
-                    need_rebalance = (mdd > mdd_thresh) | (hold_len >= max_hold)
+                    need_rebalance =  (mdd_seg >= mdd_thresh)|(hold_len >= max_hold)
                 else:
-                    # 最后一个交易步不再触发新调仓
                     need_rebalance = torch.tensor(False, device=self.device)
 
                 if bool(need_rebalance):
@@ -350,25 +387,36 @@ class OuterTraining:
 
                     w_real = w_new
                     hold_len.zero_()
+                    reset_seg_peak = True
                 else:
                     net_factor = gross_factor.clamp_min(1e-6)
                     w_real = w_after
+                    reset_seg_peak = False
 
-                # --- (3) 更新净值 & 记录 ---
+                # ---------- 2) 更新净值 & 记录 ----------
                 ret_t = net_factor - 1.0
                 daily_returns.append(float(ret_t.item()))
 
                 pv = pv * net_factor
-                pv_peak = torch.maximum(pv_peak, pv)
+
+                # segment peak 在调仓后重置，global peak 始终全局
+                if reset_seg_peak:
+                    pv_peak_seg = pv.clone()
+                else:
+                    pv_peak_seg = torch.maximum(pv_peak_seg, pv)
+
+                pv_peak_global = torch.maximum(pv_peak_global, pv)
+
                 pv_path.append(float(pv.item()))
 
                 pbar.set_postfix(
                     pv=f"{float(pv.item()):.2f}",
-                    mdd=f"{float(mdd.item()):.2%}",
+                    mdd_seg=f"{float(mdd_seg.item()):.2%}",
+                    mdd_global=f"{float(mdd_global.item()):.2%}",
                     hold=int(hold_len.item())
                 )
 
-        # 7. 计算整个 test 窗口上的指标（是一条完整轨迹的 Sharpe）
+        # 7. 指标
         returns_tensor = torch.tensor(daily_returns, dtype=torch.float32, device=self.device)
         sharpe = self.compute_sharpe(returns_tensor)
         final_value = float(pv.item())
@@ -380,10 +428,10 @@ class OuterTraining:
             f"总收益={total_return:.2%} | Sharpe={sharpe:.4f}"
         )
 
-        # 8. 保存净值曲线，方便画图/对比
+        # 8. 保存净值曲线
         out_csv = os.path.join(save_dir, "outer_backtest_test_pv.csv")
         df = pd.DataFrame({
-            "step": np.arange(len(pv_path)),  # 这里的 step 对应 day-start_idx 的相对索引
+            "step": np.arange(len(pv_path)),
             "portfolio_value": pv_path,
         })
         df.to_csv(out_csv, index=False)
@@ -402,17 +450,17 @@ def Outer_rl():
     cun_path = 'checkpoints/CN_wind_复权'
     logger = create_logger(cun_path)
     rl_trading = OuterTraining(cun_path, logger)
-    rl_trading.train_outer_only(
-        num_epochs=10,
-        batch_size=48,  # None -> 用 config.outer_batch_size
-        mdd_thresh=0.10,
-        max_hold=60,
-        save_every=1,
-        save_dir="./runs_outer_only",
-    )
+    # rl_trading.train_outer_only(
+    #     num_epochs=15,
+    #     batch_size=48,  # None -> 用 config.outer_batch_size
+    #     mdd_thresh=0.05,
+    #     max_hold=60,
+    #     save_every=1,
+    #     save_dir="./runs_outer_only",
+    # )
     rl_trading.backtest_outer_like_hier_test(
-        model_path=os.path.join("./runs_outer_only", "outer_only_epoch2.pth"),
-        mdd_thresh=0.10,
+        model_path=os.path.join("./runs_outer_only", "outer_only_epoch3.pth"),
+        mdd_thresh=0.05,
         max_hold=60,
         save_dir="./runs_outer_only"
     )

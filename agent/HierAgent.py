@@ -82,7 +82,7 @@ class HierAgent:
     # def _build_inner_critic(self):
     #     return inner_Critic(**self.inner_critic_params)
 
-    def select_outer_action(self, outer_state,ssm_input):
+    def select_outer_action(self, outer_state, ssm_input):
         with torch.no_grad():
             outer_state_tensor = outer_state.unsqueeze(0)
             ssm_input = ssm_input.unsqueeze(0)
@@ -91,17 +91,18 @@ class HierAgent:
         return action
 
 
-    def select_inner_action(self, inner_state, outer_action, prev_weight):
+    def select_inner_action(self, inner_state, inner_ssm_hidden, outer_action, prev_weight):
         with torch.no_grad():
             inner_state_tensor = inner_state.unsqueeze(0)
             outer_action_tensor = outer_action.unsqueeze(0)
             prev_weight_tensor = prev_weight.unsqueeze(0)
-            action = self.inner_actor(inner_state_tensor, outer_action_tensor, prev_weight_tensor)
+            inner_ssm_hidden = inner_ssm_hidden.unsqueeze(0)
+            action = self.inner_actor(inner_state_tensor, inner_ssm_hidden, outer_action_tensor, prev_weight_tensor)
             action = action.squeeze(0)
         return action
 
-    def store_inner_transition(self, inner_state, outer_action, prev_weight, future_ratio):
-        self.inner_replay_buffer.store(inner_state, outer_action, prev_weight, future_ratio)
+    def store_inner_transition(self, inner_state, inner_ssm_input, outer_action, prev_weight, future_ratio):
+        self.inner_replay_buffer.store(inner_state, inner_ssm_input, outer_action, prev_weight, future_ratio)
 
     def generate_sharp(self, actions, outer_prices, steps):
         trading_days_per_year = 252
@@ -145,67 +146,65 @@ class HierAgent:
                                log_alpha,
                                alpha_optim,
                                target_entropy):
+        """
+        说明：
+        - buffer 里存的是 (inner_state, inner_ssm_input, outer_action, prev_weight, future_ratios)
+        - inner actor 是确定性策略：inner_action = f(state, outer_action, prev_weight)
+        - 目标：让 inner_action 相比 outer_action 带来更高的单步收益（log-return 提升）
+        - 这里不再使用 log_probs / entropy / alpha，自然也不更新 inner_alpha
+        """
         if len(buffer) < self.inner_batch_size:
             return
 
         (inner_states,
+         inner_ssm_inputs,
          outer_actions,
          prev_weights,
          future_ratios) = buffer.sample(self.inner_batch_size)
 
         actor_optim.zero_grad()
-        alpha_optim.zero_grad()
 
-        # 1. 当前策略（基于 inner_states + outer_actions + prev_weights）生成内层权重
-        # inner_states: (B,N,5,F)
-        inner_actions, log_probs = actor(inner_states, outer_actions, prev_weights)  # (B,N), (B,1)
-        log_return_inner = torch.log(torch.sum(future_ratios * inner_actions, dim=-1) + 1e-8)
-        log_return_outer = torch.log(torch.sum(future_ratios * outer_actions, dim=-1) + 1e-8)
-        # 5. 内层的相对收益提升：
-        #    r_improve = log R_inner - log R_outer
-        r_improve = log_return_inner-log_return_outer  # (B,)
+        # 1. 当前策略生成 inner 动作
+        # inner_states:   (B, N, T, F) 或你定义的形状
+        # outer_actions:  (B, N)
+        # prev_weights:   (B, N)
+        inner_actions = actor(inner_states, inner_ssm_inputs, outer_actions, prev_weights)  # (B, N)
 
-        # 6. 目标：最大化平均提升 => 最小化 -mean(r_improve)
-        improve_loss = -r_improve.mean() * 1e6
+        # 2. 计算 inner / outer 各自的 log-return
+        # future_ratios: (B, N)，表示明天的价格比 r = p_{t+1}/p_t
+        # 组合价格比：sum_i w_i * r_i
+        port_return_inner = torch.sum(future_ratios * inner_actions, dim=-1)  # (B,)
+        port_return_outer = torch.sum(future_ratios * outer_actions.detach(), dim=-1)  # (B,)
 
-        # 7. 熵正则（结构仿 outer）
-        alpha = log_alpha.exp()
-        entropy_loss = (alpha * log_probs).mean()
+        # 避免 log(0)
+        log_return_inner = torch.log(port_return_inner + 1e-8)  # (B,)
+        log_return_outer = torch.log(port_return_outer + 1e-8)  # (B,)
 
-        # 8. alpha 自适应更新（和 outer 完全一致）
-        alpha_loss = -(alpha * (log_probs + target_entropy).detach()).mean(dim=0)
+        # 3. 相对收益提升：log R_inner - log R_outer
+        r_improve = log_return_inner - log_return_outer  # (B,)
 
-        total_loss = improve_loss + entropy_loss + alpha_loss
-        total_loss.backward()
+        # 4. 目标：最大化平均提升 => 最小化 -mean(r_improve)
+        improve_loss = -r_improve.mean()
 
+        # 可选：如果数值比较小，可以乘一个系数；你原来是 * 1e6，这里保留也可以
+        improve_loss = improve_loss * 1e6
+
+        # 5. 只对 inner actor 做梯度更新
+        improve_loss.backward()
         actor_optim.step()
-        alpha_optim.step()
 
-        # ---------- 检查梯度是否产生 NaN/Inf ----------
+        # 6. 梯度数值检查（可留可删）
         bad_grad = False
         for name, p in actor.named_parameters():
             if p.grad is not None and not torch.isfinite(p.grad).all():
-                print(f"[梯度异常-actor] {name} grad 出现 NaN/Inf")
+                print(f"[Inner梯度异常] {name} grad 出现 NaN/Inf")
                 bad_grad = True
 
-        # log_alpha 在 alpha_optim 的 param_group 里
-        for group in alpha_optim.param_groups:
-            for p in group['params']:
-                if p.grad is not None and not torch.isfinite(p.grad).all():
-                    print("[梯度异常-alpha] grad 出现 NaN/Inf")
-                    bad_grad = True
-
         if bad_grad:
-            # 打印关键调试信息
-            print("[调试] 由于梯度 NaN/Inf，跳过本次更新")
-            print("log_return_inner:", log_return_inner.detach().cpu().numpy()[:10])
-            print("log_return_outer:", log_return_outer.detach().cpu().numpy()[:10])
-            print("r_improve:", r_improve.detach().cpu().numpy()[:10])
-            print("log_probs:", log_probs.detach().cpu().numpy()[:10])
-            actor_optim.zero_grad()
-            alpha_optim.zero_grad()
+            print("[Inner] 由于梯度 NaN/Inf，建议检查 r_improve / future_ratios 的数值范围")
             return
 
+        # 返回当前 batch 的平均提升值用于日志
         return r_improve.detach().mean().item()
 
     def inner_update(self):

@@ -49,6 +49,7 @@ def process_files(file_paths,stocks,feature_cols,dates):
     asset_data = {}
     # 存储所有出现的时间点
     prices_name = ['open', 'high', 'low', 'close','adjopen','adjclose']
+    ssm_para = ['mix_pi_1','mix_mu_1','mix_sigma_1','mix_pi_2','mix_mu_2','mix_sigma_2']
     # 存储所有资产共有的时间点（交集）
     common_dates = None
 
@@ -78,6 +79,7 @@ def process_files(file_paths,stocks,feature_cols,dates):
     aligned_data = []
     aligned_prices=[]
     aligned_days=[]
+    aligned_ssm = []
     # 存储id到股票名称的映射
     id_to_stocks = {}
     stocks_to_id={}
@@ -90,12 +92,15 @@ def process_files(file_paths,stocks,feature_cols,dates):
 
         df_price = df[prices_name]
 
+        df_ssm=df[ssm_para]
+
         df_days=df[dates]
 
         # 将DataFrame转换为numpy数组
         aligned_data.append(df_features.values.T)
         aligned_prices.append(df_price.values.T)
         aligned_days.append(df_days.values.T)
+        aligned_ssm.append(df_ssm.values.T)
 
         # 存储id到股票名称的映射
         id_to_stocks[i] = asset_name
@@ -105,6 +110,7 @@ def process_files(file_paths,stocks,feature_cols,dates):
     data_tensor = np.stack(aligned_data,  axis=0).transpose(0, 2, 1)
     prices = np.stack(aligned_prices, axis=0).transpose(0, 2, 1)
     days = np.stack(aligned_days, axis=0).transpose(0, 2, 1)
+    ssm_tensor = np.stack(aligned_ssm, axis=0).transpose(0, 2, 1)
 
     # ---------- 这里新增：对齐 SSM hidden ----------
     if file_paths is not None:
@@ -116,7 +122,7 @@ def process_files(file_paths,stocks,feature_cols,dates):
     else:
         ssm_hidden = None
 
-    return data_tensor, ssm_hidden, common_dates, id_to_stocks, stocks_to_id, prices, days
+    return data_tensor, ssm_hidden, ssm_tensor, common_dates, id_to_stocks, stocks_to_id, prices, days
 
 def Datamatrix_adjclose(file_paths,stocks,start_date,end_date):
     price_frames=[]

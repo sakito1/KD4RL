@@ -53,6 +53,7 @@ future_window_size = 10
 gmm_K = 2
 use_gmm_in_train = True
 inner_sample_lambda = 0.6
+gmm_mix_lambda = 0.5
 
 # Baseline
 olmar_window_size=90
@@ -95,7 +96,7 @@ HierAgent = dict(
         inner_actor = dict(
             num_pool=53,
             num_nodes=10,
-            max_boundary=0.3,
+            max_boundary=0.5,
             trade_num=2,  # 每次分别买卖的股票数量
             in_features=None,
             hidden_dim=32,

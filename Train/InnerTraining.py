@@ -121,8 +121,8 @@ class InnerTraining:
             window_size=self.T
         )
 
-    # ===================== Inner 训练：outer/inner 都不按 sign 分支 =====================
 
+    # ===================== Inner 训练：outer/inner 都不按 sign 分支 =====================
     def run_train(self, outer_model_path):
         """
         训练模式运行:
@@ -153,10 +153,14 @@ class InnerTraining:
             )
 
             for i in batch_pbar:
-                sign = None
                 continue_step = 0
                 step = 0
-                outer_prices, outer_state, inner_state, prev_weight, sign, stocks_score = self.env.reset()
+                (outer_prices,
+                 outer_state,
+                 inner_state,
+                 outer_ssm_hidden,
+                 inner_ssm_hidden,
+                 prev_weight) = self.env.reset()
                 total_reward = 0.0
                 done = False
                 outer_action = None
@@ -166,75 +170,74 @@ class InnerTraining:
                     if outer_action is None:
                         # 外层决策（无梯度，不再按 sign 分支）
                         with torch.no_grad():
-                            outer_action, _ = self.agent.select_outer_action(
-                                outer_state, stocks_score, deterministic=False
+                            outer_action = self.agent.select_outer_action(
+                                outer_state, outer_ssm_hidden
                             )
 
                         # 单一 inner actor
                         action = self.agent.select_inner_action(
-                            inner_state, outer_action, prev_weight, deterministic=False
+                            inner_state, inner_ssm_hidden, outer_action, prev_weight
                         )
 
                         (next_outer_prices,
                          next_outer_state,
                          next_inner_state,
+                         next_outer_ssm_hidden,
+                         next_inner_ssm_hidden,
                          next_prev_weight,
                          next_outer_action,
+                         future_ratio,
                          reward,
-                         next_sign,
-                         next_inner_sign,
-                         next_stocks_score,
                          done,
                          info) = self.env.step(action, outer_action)
 
                         # 单一 inner buffer
                         self.agent.store_inner_transition(
-                            inner_state, outer_action, prev_weight,
-                            action, reward, next_inner_state, next_outer_action, done
+                            inner_state, inner_ssm_hidden, outer_action, prev_weight,
+                            future_ratio
                         )
 
-                        realtime_outer_action = next_outer_action
+                        total_reward += reward.item()
+
                         step += 1
 
                     else:
-                        # ---------- 后续 inner 决策 ----------
+                        # 单一 inner actor
                         action = self.agent.select_inner_action(
-                            inner_state, realtime_outer_action, prev_weight, deterministic=False
+                            inner_state, inner_ssm_hidden, realtime_outer_action, prev_weight
                         )
 
                         (next_outer_prices,
                          next_outer_state,
                          next_inner_state,
+                         next_outer_ssm_hidden,
+                         next_inner_ssm_hidden,
                          next_prev_weight,
                          next_outer_action,
+                         future_ratio,
                          reward,
-                         next_sign,
-                         next_inner_sign,
-                         next_stocks_score,
                          done,
                          info) = self.env.step(action, realtime_outer_action)
 
                         self.agent.store_inner_transition(
-                            inner_state, realtime_outer_action, prev_weight,
-                            action, reward, next_inner_state, next_outer_action, done
+                            inner_state,inner_ssm_hidden, realtime_outer_action, prev_weight,  future_ratio
                         )
 
-                        realtime_outer_action = next_outer_action
+                        total_reward += reward.item()
+
                         step += 1
 
-                    total_reward += reward.item()
-                    inner_state, prev_weight = next_inner_state, next_prev_weight
-
+                    # total_reward += reward.item()
+                    inner_state, prev_weight, realtime_outer_action  = next_inner_state, next_prev_weight, next_outer_action
+                    outer_ssm_hidden, inner_ssm_hidden = next_outer_ssm_hidden, next_inner_ssm_hidden
                     # ---------- outer horizon 或 牛熊反转：只重置 outer_action，不更新 outer ----------
-                    if step == self.T or (sign * next_sign == -1):
+                    if step == self.T:
                         outer_state = next_outer_state
-                        stocks_score = next_stocks_score
-                        sign = next_sign
                         step = 0
                         # 外层决策（无梯度，不按 sign）
                         with torch.no_grad():
-                            realtime_outer_action, _ = self.agent.select_outer_action(
-                                outer_state, stocks_score, deterministic=False
+                            realtime_outer_action = self.agent.select_outer_action(
+                                outer_state, outer_ssm_hidden
                             )
                         outer_action = realtime_outer_action
 
@@ -307,7 +310,7 @@ class InnerTraining:
         self.logger.info(f"开始测试，共{self.args.test_episodes}轮（GPU 模式）")
 
         for ep in range(self.args.test_episodes):
-            outer_state, inner_state, prev_weight, sign, stocks_score = self.env.test_reset()
+            outer_state, inner_state, outer_ssm_hidden, inner_ssm_hidden, prev_weight = self.env.test_reset()
             done = False
             episode_values = [self.env.initial_amount]
             outer_action = None
@@ -317,56 +320,51 @@ class InnerTraining:
                 while not done:
                     # ---------- 第一次 outer 决策 ----------
                     if outer_action is None:
-                        outer_action, _ = self.agent.select_outer_action(
-                            outer_state, stocks_score, deterministic=True
+                        outer_action = self.agent.select_outer_action(
+                            outer_state, outer_ssm_hidden
                         )
 
                         action = self.agent.select_inner_action(
-                            inner_state, outer_action, prev_weight, deterministic=True
+                            inner_state, inner_ssm_hidden, outer_action, prev_weight
                         )
 
                         (next_outer_state,
                          next_inner_state,
+                         next_outer_ssm_hidden,
+                         next_inner_ssm_hidden,
                          next_prev_weight,
                          next_outer_action,
-                         next_sign,
-                         next_inner_sign,
-                         next_stocks_score,
                          done,
-                         info) = self.env.test_step(action, outer_action)
+                         info
+                         ) = self.env.test_step(action, outer_action)
 
-                        realtime_outer_action = next_outer_action
                         step += 1
 
                     else:
                         # ---------- 后续 inner 决策 ----------
                         action = self.agent.select_inner_action(
-                            inner_state, realtime_outer_action, prev_weight, deterministic=True
+                            inner_state,inner_ssm_hidden,realtime_outer_action, prev_weight
                         )
 
                         (next_outer_state,
                          next_inner_state,
+                         next_outer_ssm_hidden,
+                         next_inner_ssm_hidden,
                          next_prev_weight,
                          next_outer_action,
-                         next_sign,
-                         next_inner_sign,
-                         next_stocks_score,
                          done,
                          info) = self.env.test_step(action, realtime_outer_action)
-
-                        realtime_outer_action = next_outer_action
                         step += 1
 
-                    inner_state, prev_weight = next_inner_state, next_prev_weight
+                    inner_state, prev_weight, realtime_outer_action = next_inner_state, next_prev_weight, next_outer_action
+                    outer_ssm_hidden, inner_ssm_hidden = next_outer_ssm_hidden, next_inner_ssm_hidden
 
                     # outer horizon 或 牛熊反转：只在这里用 sign 判一下是否重置
-                    if step == self.T or (sign * next_sign == -1):
+                    if step == self.T:
                         outer_state = next_outer_state
-                        sign = next_sign
-                        stocks_score = next_stocks_score
                         step = 0
-                        realtime_outer_action, _ = self.agent.select_outer_action(
-                            outer_state, stocks_score, deterministic=True
+                        realtime_outer_action = self.agent.select_outer_action(
+                            outer_state, outer_ssm_hidden
                         )
                         outer_action = realtime_outer_action
 
@@ -398,45 +396,66 @@ class InnerTraining:
                 save_path=f"{self.dir_path}/combined_ep{epi}.png"
             )
 
-    def run(self):
-        """执行完整的训练和/或测试流程"""
+    def run(self, outer_model_path: str = None):
+        """执行完整的训练和/或测试流程：先加载 Outer 模型训练 Inner，再在测试集回测 Inner。"""
         action_path = os.path.join(self.dir_path, 'actions')
         if not os.path.exists(action_path):
             os.makedirs(action_path)
 
-        # ===== 如需重新训练 inner，把下面注释解除 =====
+        # # ===== 1. 训练 Inner（加载 OuterTraining 的网络权重） =====
         # self.args.mode = 'train'
         # self.env = self.create_env(
-        #     'train',
-        #     config.train_start_date,
-        #     config.train_end_date,
+        #     mode='train',
+        #     start_date=config.train_start_date,
+        #     end_date=config.train_end_date,
         # )
         # action_dim = self.env.action_dim
-        # self.agent = self.create_agent(action_dim, self.args.agent_type, self.args.feature_extractor)
-        # outer_model_path = os.path.join(self.dir_path, 'portfolio_model-4.pth')
+        # self.agent = self.create_agent(
+        #     action_dim=action_dim,
+        #     agent_type=self.args.agent_type,
+        #     feature_extractor=self.args.feature_extractor
+        # )
         #
-        # self.run_train(outer_model_path)
+        # # 如果外层模型路径未显式给出，则使用默认路径（与 OuterTraining.save_dir 对齐）
+        # if outer_model_path is None:
+        #     default_outer_dir = "./runs_outer_only"
+        #     default_outer_ckpt = "outer_only_epoch3.pth"
+        #     outer_model_path = os.path.join(default_outer_dir, default_outer_ckpt)
+        #
+        # self.logger.info(f"[InnerTraining] 使用外层模型路径: {outer_model_path}")
+        # if not os.path.exists(outer_model_path):
+        #     self.logger.error(f"[InnerTraining] 找不到外层模型文件: {outer_model_path}，终止 Inner 训练。")
+        # else:
+        #     # 调用内层训练逻辑（内部会 load_outer_models 并冻结 outer）
+        #     self.run_train(outer_model_path)
 
-        # ===== 测试 =====
+        # ===== 2. 使用训练好的 Inner 模型在测试集回测 =====
         self.args.mode = 'test'
         self.env = self.create_env(
-            'test',
-            config.test_start_date,
-            config.test_end_date
+            mode='test',
+            start_date=config.test_start_date,
+            end_date=config.test_end_date,
         )
         action_dim = self.env.action_dim
-        self.agent = self.create_agent(action_dim, self.args.agent_type, self.args.feature_extractor)
+        self.agent = self.create_agent(
+            action_dim=action_dim,
+            agent_type=self.args.agent_type,
+            feature_extractor=self.args.feature_extractor
+        )
 
-        model_path = os.path.join(self.dir_path, 'inner_retrained_model-0.pth')
-        if os.path.exists(model_path):
-            self.agent.load_model(model_path, training=False)
-            self.logger.info(f"成功加载模型：{model_path}")
+        # 默认加载第 0 轮保存的内层模型进行测试
+        inner_ckpt = os.path.join(self.dir_path, 'inner_retrained_model-1.pth')
+        if os.path.exists(inner_ckpt):
+            self.agent.load_model(inner_ckpt, training=False)
+            self.logger.info(f"[InnerTraining] 成功加载内层模型进行测试: {inner_ckpt}")
             self.run_test()
         else:
-            self.logger.error(f"测试模型未找到: {model_path}")
+            self.logger.error(f"[InnerTraining] 测试模型未找到: {inner_ckpt}")
 
 
 # 主函数接口
 def Inner_RL(cun_path, logger):
+    # 假设你要用 outer_only_epoch3.pth 做 inner 的 teacher
+    outer_ckpt = "./runs_outer_only/outer_only_epoch3.pth"
     rl_trading = InnerTraining(cun_path, logger)
-    rl_trading.run()
+    rl_trading.run(outer_ckpt)
