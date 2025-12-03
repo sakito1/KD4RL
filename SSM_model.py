@@ -2,7 +2,7 @@
 # 关键模型训练部分
 
 
-import math, os, argparse
+import math, os, argparse, itertools
 import numpy as np
 import pandas as pd
 import torch
@@ -572,28 +572,44 @@ def generate_bull_bear_labels(model: SwitchingSSM,
 
     return labels
 
-# ---------------- Main ----------------
-
 def main(csv_paths,
          date_col="Date",
          feature_cols=FEATURE_NAMES,
+         # 固定不搜索的超参数
          seq_len=256,
+         K=2,
+         lr=1e-3,
+         batch_size=1024,
+         epochs=10,
+         # 要搜索的超参数的默认值（只是默认中心点）
          stride=8,
          hidden_dim=32,
-         K=2,
-         lambda_switch=1,
-         lr=1e-3,
-         batch_size=64,
-         epochs=10,
+         asset_emb_dim=8,
+         kappa_sticky=2.0,
+         lambda_switch=1.0,
+         # 其他
          out_dir="ssm_multi_outputs",
-         device_str='cuda' if torch.cuda.is_available() else 'cpu'):
+         device_str='cuda' if torch.cuda.is_available() else 'cpu',
+         hyperparam_grid=None):
     """
-    csv_paths: list[str]，每个路径是一只资产
+    需要搜索的超参数：
+      - stride:        训练集滑窗步长
+      - hidden_dim:    隐状态维度
+      - asset_emb_dim: 资产 embedding 维度
+      - kappa_sticky:  转移矩阵对角粘性强度
+      - lambda_switch: 切换惩罚系数
+
+    固定超参数：
+      - seq_len, K, lr, batch_size, epochs
     """
+    # ---------- 时间切分 ----------
     train_start_date = config.train_start_date
-    train_end_date = config.train_end_date
-    test_start_date = config.test_start_date
-    test_end_date = config.test_end_date
+    train_end_date   = config.train_end_date
+    val_start_date   = getattr(config, "valid_start_date", config.valid_start_date)
+    val_end_date     = getattr(config, "valid_end_date",   config.valid_end_date)
+    test_start_date  = config.test_start_date
+    test_end_date    = config.test_end_date
+
     if isinstance(csv_paths, str):
         csv_paths = [csv_paths]
     num_assets = len(csv_paths)
@@ -602,69 +618,205 @@ def main(csv_paths,
 
     all_X_tr, all_y_tr, all_idx_tr = [], [], []
     all_X_va, all_y_va, all_idx_va = [], [], []
+    all_X_te, all_y_te, all_idx_te = [], [], []
     asset_names = []
 
-    # 多资产读取 & 标准化 & 切 train/val
+    # ---------- 1. 多资产读取 & 标准化 & 切 train/val/test ----------
     for a, csv_path in enumerate(csv_paths):
         df = pd.read_csv(csv_path, parse_dates=[date_col], index_col=date_col).sort_index()
         df = df[(df.index >= train_start_date) & (df.index <= test_end_date)]
+
         if feature_cols is None:
             feat_cols = [c for c in df.columns if c != "adjopen"]
         else:
             feat_cols = feature_cols
 
         X_all, y_all, idx_all = causal_rolling_normalize(df, feat_cols, window=config.outer_window)
-        # idx_all 是 DatetimeIndex（causal_rolling_normalize 里保留的索引）
+
         mask_train = (idx_all >= train_start_date) & (idx_all <= train_end_date)
-        mask_test = (idx_all >= test_start_date) & (idx_all <= test_end_date)
+        mask_val   = (idx_all >= val_start_date)   & (idx_all <= val_end_date)
+        mask_test  = (idx_all >= test_start_date)  & (idx_all <= test_end_date)
 
         X_tr, y_tr, idx_tr = X_all[mask_train], y_all[mask_train], idx_all[mask_train]
-        X_va, y_va, idx_va = X_all[mask_test], y_all[mask_test], idx_all[mask_test]
+        X_va, y_va, idx_va = X_all[mask_val],   y_all[mask_val],   idx_all[mask_val]
+        X_te, y_te, idx_te = X_all[mask_test],  y_all[mask_test],  idx_all[mask_test]
 
         all_X_tr.append(X_tr); all_y_tr.append(y_tr); all_idx_tr.append(idx_tr)
         all_X_va.append(X_va); all_y_va.append(y_va); all_idx_va.append(idx_va)
+        all_X_te.append(X_te); all_y_te.append(y_te); all_idx_te.append(idx_te)
         asset_names.append(os.path.basename(csv_path))
 
-    # 训练/验证集（多资产）
-    ds_tr = MultiAssetWindows(all_X_tr, all_y_tr, seq_len=seq_len, stride=stride)
-    ds_va = MultiAssetWindows(all_X_va, all_y_va, seq_len=seq_len, stride=seq_len)
-    dl_tr = DataLoader(ds_tr, batch_size=batch_size, shuffle=True, drop_last=True)
-    dl_va = DataLoader(ds_va, batch_size=batch_size, shuffle=False, drop_last=False)
+    # ---------- 2. 构造搜索空间（只含 5 个需要搜索的超参） ----------
+    base_grid = {
+        "stride":        [stride],
+        "hidden_dim":    [hidden_dim],
+        "asset_emb_dim": [asset_emb_dim],
+        "kappa_sticky":  [kappa_sticky],
+        "lambda_switch": [lambda_switch],
+    }
 
-    model = SwitchingSSM(x_dim=all_X_tr[0].shape[1],
-                         h_dim=hidden_dim,
-                         K=K,
-                         num_assets=num_assets,
-                         asset_emb_dim=8,
-                         kappa_sticky=2.0).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
+    # 如果用户传 hyperparam_grid，就覆盖这些 key
+    if hyperparam_grid is not None:
+        search_space = {}
+        for k, v in base_grid.items():
+            if k in hyperparam_grid:
+                search_space[k] = hyperparam_grid[k]
+            else:
+                search_space[k] = v
+        # 增加可能额外的 key（一般用不到，但兼容）
+        for k, v in hyperparam_grid.items():
+            if k not in search_space:
+                search_space[k] = v
+    else:
+        search_space = base_grid
 
-    best = float("inf")
+    print("\n[Hyperparam Search Space]")
+    for k, v in search_space.items():
+        print(f"  {k}: {v}")
+
+    best_combo   = None
+    best_val_nll = float("inf")
+    best_state   = None
+
+    # ---------- 3. 网格搜索：train 训练 + val 选超参 ----------
+    for values in itertools.product(*search_space.values()):
+        hp = dict(zip(search_space.keys(), values))
+        print(f"\n[GridSearch] testing hyperparams: {hp}")
+
+        # 3.1 根据 stride 构造 train/val 数据集
+        try:
+            ds_tr_hp = MultiAssetWindows(all_X_tr, all_y_tr,
+                                         seq_len=seq_len,
+                                         stride=int(hp["stride"]))
+            ds_va_hp = MultiAssetWindows(all_X_va, all_y_va,
+                                         seq_len=seq_len,
+                                         stride=seq_len)  # 验证集用不重叠窗口
+        except Exception as e:
+            print(f"[GridSearch] Skip hp={hp} because dataset build failed: {e}")
+            continue
+
+        if len(ds_tr_hp) == 0 or len(ds_va_hp) == 0:
+            print(f"[GridSearch] Skip hp={hp} because ds_tr or ds_va is empty.")
+            continue
+
+        dl_tr_hp = DataLoader(ds_tr_hp, batch_size=batch_size, shuffle=True,  drop_last=True)
+        dl_va_hp = DataLoader(ds_va_hp, batch_size=batch_size, shuffle=False, drop_last=False)
+
+        # 3.2 构造当前超参下的模型
+        model_hp = SwitchingSSM(
+            x_dim=all_X_tr[0].shape[1],
+            h_dim=int(hp["hidden_dim"]),
+            K=K,
+            num_assets=num_assets,
+            asset_emb_dim=int(hp["asset_emb_dim"]),
+            kappa_sticky=float(hp["kappa_sticky"]),
+        ).to(device)
+
+        opt_hp = torch.optim.Adam(
+            model_hp.parameters(),
+            lr=lr,
+            weight_decay=1e-6
+        )
+
+        best_va_for_hp = float("inf")
+        best_state_hp  = None
+
+        for ep in range(1, epochs + 1):
+            tr = train_loop(model_hp, dl_tr_hp, opt_hp, device,
+                            lambda_switch=float(hp["lambda_switch"]))
+            va = eval_loop(model_hp, dl_va_hp, device)
+            if va < best_va_for_hp:
+                best_va_for_hp = va
+                best_state_hp  = {k: v.detach().cpu().clone() for k, v in model_hp.state_dict().items()}
+            print(f"[GridSearch] Epoch {ep:03d} | train {tr:.6f} | valid {va:.6f} | best_val_hp {best_va_for_hp:.6f}")
+
+        if best_va_for_hp < best_val_nll:
+            best_val_nll = best_va_for_hp
+            best_combo   = hp
+            best_state   = best_state_hp
+
+    if best_combo is None:
+        raise RuntimeError("Grid search did not evaluate any hyperparameter combination.")
+
+    print(f"\n[GridSearch] Best hyperparams: {best_combo} with val NLL={best_val_nll:.6f}")
+
+    # ---------- 4. 用 best_combo 重新训练模型，并保存 best_multi.pth ----------
     best_path = os.path.join(out_dir, "best_multi.pth")
 
-    for ep in range(1, epochs + 1):
-        tr = train_loop(model, dl_tr, opt, device,
-                        lambda_switch=lambda_switch)
-        va = eval_loop(model, dl_va, device)
-        if va < best:
-            best = va
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            torch.save({"model_state": best_state}, best_path)
-        print(f"Epoch {ep:03d} | train {tr:.6f} | valid {va:.6f} | best {best:.6f}")
-    print(f"[Info] Best model saved to: {best_path}")
+    stride_best       = int(best_combo["stride"])
+    hidden_dim_best   = int(best_combo["hidden_dim"])
+    asset_emb_best    = int(best_combo["asset_emb_dim"])
+    kappa_sticky_best = float(best_combo["kappa_sticky"])
+    lambda_best       = float(best_combo["lambda_switch"])
 
-    # 加载最优模型
+    ds_tr_final = MultiAssetWindows(all_X_tr, all_y_tr,
+                                    seq_len=seq_len,
+                                    stride=stride_best)
+    ds_va_final = MultiAssetWindows(all_X_va, all_y_va,
+                                    seq_len=seq_len,
+                                    stride=seq_len)
+    ds_te_final = MultiAssetWindows(all_X_te, all_y_te,
+                                    seq_len=seq_len,
+                                    stride=seq_len)
+
+    dl_tr_final = DataLoader(ds_tr_final, batch_size=batch_size, shuffle=True,  drop_last=True)
+    dl_va_final = DataLoader(ds_va_final, batch_size=batch_size, shuffle=False, drop_last=False)
+
+    model = SwitchingSSM(
+        x_dim=all_X_tr[0].shape[1],
+        h_dim=hidden_dim_best,
+        K=K,
+        num_assets=num_assets,
+        asset_emb_dim=asset_emb_best,
+        kappa_sticky=kappa_sticky_best,
+    ).to(device)
+
+    opt = torch.optim.Adam(
+        model.parameters(),
+        lr=lr,
+        weight_decay=1e-6
+    )
+
+    best_val = float("inf")
+    best_state_final = None
+
+    for ep in range(1, epochs + 1):
+        tr = train_loop(model, dl_tr_final, opt, device,
+                        lambda_switch=lambda_best)
+        va = eval_loop(model, dl_va_final, device)
+        if va < best_val:
+            best_val = va
+            best_state_final = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            # 已经保存了最优参数
+            torch.save(
+                {"model_state": best_state_final,
+                 "hyperparams":  best_combo},
+                best_path
+            )
+        print(f"[FinalTrain] Epoch {ep:03d} | train {tr:.6f} | valid {va:.6f} | best_val {best_val:.6f}")
+
+    print(f"[Info] Best final model saved to: {best_path}")
+
+    # ---------- 5. 在 test 集上评估 NLL ----------
     ck = torch.load(best_path, map_location=device)
     model.load_state_dict(ck["model_state"])
     model.eval()
 
-    # ===== per-asset 牛熊推断 / 绘图 / 打印 =====
+    if len(ds_te_final) > 0:
+        dl_te_final = DataLoader(ds_te_final, batch_size=batch_size, shuffle=False, drop_last=False)
+        test_nll = eval_loop(model, dl_te_final, device)
+        print(f"[Test] NLL on test set: {test_nll:.6f}")
+    else:
+        print("[Test] Test set is empty; skipping evaluation.")
+
+    # ---------- 6. per-asset 牛熊推断 / 画图 / 统计 ----------
     for a in range(num_assets):
         name = asset_names[a] if a < len(asset_names) else f"asset_{a}"
         print(f"\n========== Asset {a}: {name} ==========")
 
         X_tr_a, y_tr_a, idx_tr_a = all_X_tr[a], all_y_tr[a], all_idx_tr[a]
         X_va_a, y_va_a, idx_va_a = all_X_va[a], all_y_va[a], all_idx_va[a]
+        X_te_a, y_te_a, idx_te_a = all_X_te[a], all_y_te[a], all_idx_te[a]
 
         if len(y_tr_a) == 0 or len(y_va_a) == 0:
             print(f"[Skip] Asset {name} has empty train/val after split.")
@@ -718,8 +870,8 @@ def main(csv_paths,
         print("[0=Bull,1=Bear] Predicted emission statistics (gamma-weighted)")
 
         def print_mu_sigma_stats(mu, sigma, gamma, tag):
-            K = mu.shape[1]
-            for k in range(min(2, K)):
+            K_local = mu.shape[1]
+            for k in range(min(2, K_local)):
                 w = gamma[:, k]
                 w = w / (w.sum() + 1e-12)
                 mu_mean  = float(np.sum(mu[:, k] * w))
@@ -731,23 +883,35 @@ def main(csv_paths,
         print_mu_sigma_stats(mu_tr, sig_tr, gamma_tr, "Train")
         print_mu_sigma_stats(mu_va, sig_va, gamma_va, "Val")
 
-        # ===== 额外：验证集在线推理（不过未来）与绘图 =====
-        gamma_va_online, labels_va_online, mu_va_online, sig_va_online = infer_online_gamma_asset(
-            model, X_va_a, y_va_a, a, device, bull_bear=(bull_id, bear_id), return_mu_sigma=True
-        )
-        plot_cumret_with_regimes(
-            idx_va_a, y_va_a, labels_va_online,
-            title=f"Val ONLINE filtering (0=Bull,1=Bear) - {name}",
-            outpath=os.path.join(out_dir, f"{name}_val_online_regimes.png")
-        )
-        print(f"[Online] {name} validation online regime plot saved ->",
-              os.path.join(out_dir, f"{name}_val_online_regimes.png"))
+        # 7) 测试集（如果有）
+        if len(y_te_a) > 0:
+            gamma_te_raw, mu_te_raw, sig_te_raw = infer_full_gamma_asset(model, X_te_a, y_te_a, a, device)
+            labels_te_raw = gamma_te_raw.argmax(axis=1)
+            mu_te, sig_te, gamma_te = reorder_by_bull_bear(mu_te_raw, sig_te_raw, gamma_te_raw, bull_id, bear_id)
+            labels_te = remap_regimes(labels_te_raw, bull_id, bear_id)
+
+            plot_cumret_with_regimes(idx_te_a, y_te_a, labels_te,
+                                     title=f"Test cumulative return (0=Bull,1=Bear) - {name}",
+                                     outpath=os.path.join(out_dir, f"{name}_test_cumret_regimes.png"))
+            print_real_ret_stats_mapped(y_te_a, labels_te, "Test")
+            print_mu_sigma_stats(mu_te, sig_te, gamma_te, "Test")
+        else:
+            print(f"[Info] Asset {name} has empty test data; skipping test inference.")
 
     print("\n[Info] Global model parameters:")
     model.print_model_params()
 
-if __name__ == "__main__":
-    path = 'Dataset/沪深数据/feature'
-    with open('utils/SH_pool.txt') as f:
-        stocks = [os.path.join(path, line.strip() + '.csv') for line in f.readlines()]
-    main(stocks)
+# if __name__ == "__main__":
+#     path = 'Dataset/Nas100数据/feature'
+#     with open('utils/NAS100_pool.txt') as f:
+#         stocks = [os.path.join(path, line.strip() + '.csv') for line in f.readlines()]
+#
+#     hyperparam_grid = {
+#         "stride": [8],
+#         "hidden_dim": [32],
+#         "asset_emb_dim": [4, 8, 16],
+#         "kappa_sticky": [1.0, 2.0, 4.0],
+#         "lambda_switch": [0.3, 1.0],
+#     }
+#
+#     main(stocks, hyperparam_grid=hyperparam_grid)

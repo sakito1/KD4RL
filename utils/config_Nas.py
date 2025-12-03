@@ -1,7 +1,8 @@
 # base parameters (do not modify)
 train_start_date = "2000-04-07"
-# train_start_date = "2019-07-22"
-train_end_date = "2019-12-31"
+train_end_date = "2016-12-30"
+valid_start_date = "2017-01-03"
+valid_end_date = "2019-12-31"
 test_start_date = "2020-01-02"
 test_end_date = "2025-10-03"
 
@@ -28,7 +29,7 @@ print_interval = 10
 min_trade_days = 720 # 最小交易天数
 initial_amount = 1e3 # 初始资金
 window_size=30
-inner_CAPACITY=5000 # 经验回放池的大小
+inner_CAPACITY=2000 # 经验回放池的大小
 outer_CAPACITY=1000 # 经验回放池的大小
 gamma=0.5 # 折扣因子
 gamma1=0.99
@@ -47,6 +48,12 @@ outer_horizon = 60
 short_term=10
 # 知识蒸馏的相关参数,输入的未来时间窗口大小
 future_window_size = 10
+
+# 关于SSM进入模型训练的流程
+gmm_K = 2
+use_gmm_in_train = True
+inner_sample_lambda = 0.6
+gmm_mix_lambda = 0.8
 
 # Baseline
 olmar_window_size=90
@@ -86,9 +93,9 @@ HierAgent = dict(
             trade_num=10,  # 每次交易的股票数量
         ),
         inner_actor = dict(
-            num_pool=53,
+            num_pool=39,
             num_nodes=10,
-            max_boundary=0.3,
+            max_boundary=0.5,
             trade_num=2,  # 每次分别买卖的股票数量
             in_features=None,
             hidden_dim=32,
@@ -109,8 +116,9 @@ HierAgent = dict(
 # 输入env的数据参数，包括数据来源，特征，投资组合股票
 dataset = dict(
     type = "PortfolioManagementDataset",
-    data_path="Dataset/Nas100数据/feature_gmm",
+    data_path="Dataset/Nas100数据/feature_ssm",
     raw_path="Dataset/Nas100数据/raw",
+    data_SSM_path = 'Dataset/Nas100数据/feature_abk_abk',
     market_path="占位符",
     stocks_path ="utils/NAS100_pool.txt",
     prices_name = ['open', 'high', 'low', 'close'],

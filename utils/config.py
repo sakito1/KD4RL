@@ -1,6 +1,8 @@
 # base parameters (do not modify)
 train_start_date = "2000-04-07"
-train_end_date = "2019-12-31"
+train_end_date = "2016-12-30"
+valid_start_date = "2017-01-03"
+valid_end_date = "2019-12-31"
 test_start_date = "2020-01-02"
 test_end_date = "2025-02-28"
 
@@ -53,7 +55,7 @@ future_window_size = 10
 gmm_K = 2
 use_gmm_in_train = True
 inner_sample_lambda = 0.6
-gmm_mix_lambda = 0.5
+gmm_mix_lambda = 0.8
 
 # Baseline
 olmar_window_size=90
@@ -113,12 +115,12 @@ HierAgent = dict(
     )
 ),
 )
-
 # 输入env的数据参数，包括数据来源，特征，投资组合股票
 dataset = dict(
     type = "PortfolioManagementDataset",
-    data_path="Dataset/沪深数据/feature_gmm",
+    data_path = 'Dataset/沪深数据/feature_ssm',
     raw_path="Dataset/沪深数据/raw",
+    data_SSM_path = 'Dataset/沪深数据/feature_abk_abk',
     market_path="占位符",
     stocks_path ="utils/SH_pool.txt",
     prices_name = ['open', 'high', 'low', 'close'],

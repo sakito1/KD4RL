@@ -75,6 +75,8 @@ class alphastock_main:
         # 由于不是高频交易，可以不考虑交易成本
         transaction_cost_pct = 0
         # 回测的部分，这部分需要按照
+        self.start_valid_date = config.valid_start_date
+        self.end_valid_date = config.valid_end_date
         self.start_test_date = config.test_start_date
         self.end_test_date = config.test_end_date
 
@@ -90,7 +92,7 @@ class alphastock_main:
 
         self.model_param['in_features'] = len(features_name) + len(temporals_name)
         # 加载关键数据，返回array格式的数据
-        self.data_tensor, _, self.all_dates, _, _, self.prices, days_feature = \
+        self.data_tensor, _,_, self.all_dates, _, _, self.prices, days_feature = \
         process_files(dataset['data_path'],self.stocks,features_name, temporals_name)
         assert self.data_tensor.shape[0] == days_feature.shape[0], "资产数量不一致"
         assert self.data_tensor.shape[1] == days_feature.shape[1], "天数不一致"
@@ -103,6 +105,15 @@ class alphastock_main:
         # 打印数据形状信息
         logger.info(f"环境加载资产数据：价格形状 {self.prices.shape}, 训练样本数 {len(self.sample_list)}")
 
+        # ======== 验证集 step 列表（用于模型选择） ========
+        if self.start_valid_date is not None and self.end_valid_date is not None:
+            self.valid_step_list, self.valid_dates = self.get_test_index(self.start_valid_date, self.end_valid_date)
+            logger.info(f"验证集时间区间: {self.start_valid_date} ~ {self.end_valid_date}, "
+                        f"step 数量 {len(self.valid_step_list)}")
+        else:
+            self.valid_step_list, self.valid_dates = None, None
+            logger.info("未配置 valid_start_date / valid_end_date，跳过验证集模型选择。")
+
         # 生成测试step列表
         self.test_step_list, self.test_dates = self.get_test_index(self.start_test_date, self.end_test_date)
 
@@ -113,9 +124,14 @@ class alphastock_main:
         self.model = LSTMDRL(**self.model_param).to(self.device)
         self.optim = torch.optim.Adam(self.model.parameters(), lr=1e-3)
 
+        # ======== 验证集最优模型记录 ========
+        self.best_val_sharpe = -np.inf
+        self.best_epoch = -1
+
     def train(self):
         dataloader = BasedDataLoader(self.sample_list)
         for epoch in range(self.num_epoch):
+            self.model.train()
             for i, batch in enumerate(dataloader.generate_batches(self.batch_size)):
                 loss = 0
                 # 每个idx表示投资起点，input_list表示从这个投资起点每个时间步的起点
@@ -123,8 +139,8 @@ class alphastock_main:
                     input_list = [idx + i * self.step_size for i in range(self.num_steps)]
                     # 随机打乱当前batch内的序列顺序
                     random.shuffle(input_list)
-                    input = self.generate_input(input_list).to(self.device)
-                    actions = self.model(input)
+                    _input = self.generate_input(input_list).to(self.device)
+                    actions = self.model(_input)
                     # 计算每个trajectory的夏普率损失
                     loss += self.generate_sharp(actions, input_list)
 
@@ -135,11 +151,94 @@ class alphastock_main:
                 self.optim.step()
                 self.logger.info(f"Epoch {epoch}, Batch {i}, Loss: {loss.item()}")
 
-            torch.save(self.model.state_dict(), os.path.join(self.cun_file, f'model_{epoch}.pth'))
-            self.logger.info(f"Epoch {epoch} model test")
-            self.test()
-            self.model.train()
+            # ======== 每个 epoch 结束以后：仅用验证集 Sharpe 选模型 ========
+            if self.valid_step_list is not None and len(self.valid_step_list) > 0:
+                val_sharpe = self.validate()
+                self.logger.info(f"[Epoch {epoch}] 验证集 Sharpe: {val_sharpe:.4f}")
+                if val_sharpe > self.best_val_sharpe:
+                    self.best_val_sharpe = val_sharpe
+                    self.best_epoch = epoch
+                    best_path = os.path.join(self.cun_file, 'best_model.pth')
+                    torch.save(self.model.state_dict(), best_path)
+                    self.logger.info(f"验证集 Sharpe 提升，保存当前最优模型到: {best_path}")
+            else:
+                # 没有验证集：按 epoch 保存，最后用最后一个模型做测试
+                epoch_path = os.path.join(self.cun_file, f'model_{epoch}.pth')
+                torch.save(self.model.state_dict(), epoch_path)
+                self.logger.info(f"未配置验证集，保存当前 epoch 模型: {epoch_path}")
 
+        # ======== 训练结束：加载最优模型，在测试集回测 ========
+        if self.best_epoch >= 0:
+            best_path = os.path.join(self.cun_file, 'best_model.pth')
+            self.logger.info(f"训练结束，加载验证集最优模型（epoch={self.best_epoch}）进行测试: {best_path}")
+            self.model.load_state_dict(torch.load(best_path, map_location=self.device))
+        else:
+            # 没有验证集的情况：使用最后一个 epoch 的权重
+            last_path = os.path.join(self.cun_file, f'model_{self.num_epoch - 1}.pth')
+            self.logger.info(f"未使用验证集，加载最后一个 epoch 模型进行测试: {last_path}")
+            self.model.load_state_dict(torch.load(last_path, map_location=self.device))
+
+        self.test()
+
+    # ====================== 验证：仅用于模型选择 ======================
+    def validate(self):
+        """
+        仅用于模型选择：
+        - 在验证集上跑一遍
+        - 不写文件，不画图
+        - 只计算一个 Sharpe 并返回
+        """
+        if self.valid_step_list is None or len(self.valid_step_list) == 0:
+            return -np.inf
+
+        self.model.eval()
+        with torch.no_grad():
+            # 1. 前向
+            val_input = self.generate_input(self.valid_step_list).to(self.device)
+            actions = self.model(val_input)  # [num_traj, num_stocks]
+
+            # 2. 时间展开成逐日权重
+            weights = torch.repeat_interleave(
+                input=actions,
+                repeats=self.step_size,
+                dim=0
+            ).detach().cpu().numpy()
+
+            # 3. 对齐验证集价格
+            adjo = self.adjo[:, self.valid_step_list[0]:
+                                self.valid_step_list[0] + len(self.valid_dates)].numpy()
+            # 权重长度截断为 L-1
+            weights = weights[:adjo.shape[1] - 1, :]
+
+            # 4. 按持仓区间进行权重“漂移”更新（和 generate_estimate 一致）
+            start_day = self.valid_step_list[0]
+            input_list2 = [day - start_day for day in self.valid_step_list]
+            input_list2.append(adjo.shape[1] - 1)
+
+            for i, day in enumerate(self.valid_step_list):
+                prev_action = actions[i].unsqueeze(1).detach().cpu().numpy()
+                for j in range(input_list2[i] + 1, input_list2[i + 1]):
+                    adjo_ratio = adjo[:, j:j + 1] / adjo[:, j - 1:j]
+                    prev_action = prev_action * adjo_ratio / np.sum(prev_action * adjo_ratio)
+                    weights[j, :] = prev_action.squeeze(-1)
+
+            # 5. 根据权重 + 价格计算每日收益率
+            returns = np.sum(
+                weights.T * (adjo[:, 1:] - adjo[:, :-1]) / adjo[:, :-1],
+                axis=0
+            )  # [L-1]
+
+            # 6. 只计算 Sharpe 作为模型选择指标
+            mean_ret = returns.mean()
+            vol_ret = returns.std()
+            if vol_ret <= 0:
+                sharpe = -np.inf
+            else:
+                ann_return = self.annualize_returns(mean_ret)
+                ann_vol = self.annualize_volatility(vol_ret)
+                sharpe = ann_return / ann_vol
+
+        return sharpe
 
     def test(self):
         # self.model = LSTMDRL(**self.model_param).to(self.device)

@@ -97,6 +97,106 @@ class InnerTraining:
         except OSError as e:
             self.logger.info(f"创建目录失败: {e}")
 
+    # ===== 一些基础工具 =====
+    def compute_sharpe(self, returns: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+        """
+        输入:
+            returns: [T] 的日收益率张量 (float32, 在 CPU/GPU 均可)
+        输出:
+            标量 Sharpe 比率 (float32 Tensor)
+        """
+        if returns.numel() == 0:
+            return torch.tensor(0.0, device=self.device)
+        mean = returns.mean()
+        std = returns.std(unbiased=False).clamp_min(eps)
+        sharpe = mean / std * torch.sqrt(torch.tensor(252.0, device=self.device))
+        return sharpe
+
+    def _eval_inner_on_env(self, env) -> dict:
+        """
+        在给定环境 env 上评估当前 Outer+Inner 策略表现。
+        逻辑基本复用 run_test，只跑一遍，手动算 Sharpe。
+        """
+        device = self.device
+        outer_state, inner_state, outer_ssm_hidden, inner_ssm_hidden, prev_weight = env.test_reset()
+        done = False
+        outer_action = None
+        step = 0
+
+        pv_prev = float(env.initial_amount)
+        daily_returns = []
+
+        with torch.no_grad():
+            while not done:
+                # 第一次 outer 决策
+                if outer_action is None:
+                    outer_action = self.agent.select_outer_action(
+                        outer_state, outer_ssm_hidden
+                    )
+
+                    action = self.agent.select_inner_action(
+                        inner_state, inner_ssm_hidden, outer_action, prev_weight
+                    )
+
+                    (next_outer_state,
+                     next_inner_state,
+                     next_outer_ssm_hidden,
+                     next_inner_ssm_hidden,
+                     next_prev_weight,
+                     next_outer_action,
+                     done,
+                     info) = env.test_step(action, outer_action)
+
+                    step += 1
+                else:
+                    action = self.agent.select_inner_action(
+                        inner_state, inner_ssm_hidden, realtime_outer_action, prev_weight
+                    )
+
+                    (next_outer_state,
+                     next_inner_state,
+                     next_outer_ssm_hidden,
+                     next_inner_ssm_hidden,
+                     next_prev_weight,
+                     next_outer_action,
+                     done,
+                     info) = env.test_step(action, realtime_outer_action)
+
+                    step += 1
+
+                # 更新状态
+                inner_state, prev_weight, realtime_outer_action = (
+                    next_inner_state,
+                    next_prev_weight,
+                    next_outer_action,
+                )
+                outer_ssm_hidden, inner_ssm_hidden = next_outer_ssm_hidden, next_inner_ssm_hidden
+
+                # outer horizon 到期：重新产生 outer_action
+                if step == self.T and not done:
+                    outer_state = next_outer_state
+                    step = 0
+                    realtime_outer_action = self.agent.select_outer_action(
+                        outer_state, outer_ssm_hidden
+                    )
+                    outer_action = realtime_outer_action
+
+                pv_cur = float(info["portfolio_value"])
+                ret_t = pv_cur / pv_prev - 1.0
+                daily_returns.append(ret_t)
+                pv_prev = pv_cur
+
+        returns_tensor = torch.tensor(daily_returns, dtype=torch.float32, device=device)
+        sharpe = self.compute_sharpe(returns_tensor)
+        final_value = pv_prev
+        total_return = final_value / float(env.initial_amount) - 1.0
+
+        return {
+            "final_value": final_value,
+            "total_return": total_return,
+            "sharpe": sharpe,
+        }
+
     def create_agent(self, action_dim: int, agent_type: str, feature_extractor: str):
         """创建智能体"""
         agents = {
@@ -107,35 +207,49 @@ class InnerTraining:
             extractor_type=feature_extractor
         )
 
-    def create_env(self, mode, start_date, end_date):
-        """创建环境"""
+    def create_env(self, mode, start_date, end_date, sub_dir: str = None):
+        """创建环境，支持 train/val/test 使用不同子目录"""
         env_dict = {
             'Hier': Hier_Env
         }
+        if sub_dir is None:
+            cun_file = self.dir_path
+        else:
+            cun_file = os.path.join(self.dir_path, sub_dir)
+            os.makedirs(cun_file, exist_ok=True)
+
         return env_dict[self.args.Envtype](
             mode=mode,
             start_date=start_date,
             end_date=end_date,
-            cun_file=self.dir_path,
+            cun_file=cun_file,
             logger=self.logger,
             window_size=self.T
         )
 
-
     # ===================== Inner 训练：outer/inner 都不按 sign 分支 =====================
-    def run_train(self, outer_model_path):
+    def run_train(self, outer_model_path, train_env, val_env):
         """
         训练模式运行:
-        - Outer: 预训练 + 冻结，只负责给 outer_action（统一接口，不按 sign 分支）
+        - Outer: 预训练 + 冻结，只负责给 outer_action（统一接口）
         - Inner: 单一 inner actor，不分 bull / bear
+        同时每个 epoch 在验证集上评估 Sharpe，保存 best inner 模型。
         """
         reward_history = []
         value_history = []
         steps_history = []
         self.logger.info(
             f"开始训练内层模型，共{self.args.inner_train_episodes}轮 "
-            f"(Outer: Frozen, Inner: Single Actor, Outer 也不按 sign 选择)"
+            f"(Outer: Frozen, Inner: Single Actor)"
         )
+
+        # 使用训练环境
+        self.env = train_env
+
+        # 验证集最优 Sharpe 记录
+        best_val_sharpe = -1e9
+        best_val_epoch = -1
+        best_val_model_path = os.path.join(self.dir_path, "inner_only_best_val.pth")
 
         # --- 加载并冻结外层模型 ---
         if outer_model_path and os.path.exists(outer_model_path):
@@ -168,7 +282,7 @@ class InnerTraining:
                 while not done:
                     # ---------- 第一次 outer 决策 ----------
                     if outer_action is None:
-                        # 外层决策（无梯度，不再按 sign 分支）
+                        # 外层决策（无梯度）
                         with torch.no_grad():
                             outer_action = self.agent.select_outer_action(
                                 outer_state, outer_ssm_hidden
@@ -191,18 +305,17 @@ class InnerTraining:
                          done,
                          info) = self.env.step(action, outer_action)
 
-                        # 单一 inner buffer
+                        # inner buffer
                         self.agent.store_inner_transition(
                             inner_state, inner_ssm_hidden, outer_action, prev_weight,
                             future_ratio
                         )
 
                         total_reward += reward.item()
-
                         step += 1
 
                     else:
-                        # 单一 inner actor
+                        # 后续 inner 决策
                         action = self.agent.select_inner_action(
                             inner_state, inner_ssm_hidden, realtime_outer_action, prev_weight
                         )
@@ -220,21 +333,24 @@ class InnerTraining:
                          info) = self.env.step(action, realtime_outer_action)
 
                         self.agent.store_inner_transition(
-                            inner_state,inner_ssm_hidden, realtime_outer_action, prev_weight,  future_ratio
+                            inner_state, inner_ssm_hidden, realtime_outer_action, prev_weight, future_ratio
                         )
 
                         total_reward += reward.item()
-
                         step += 1
 
-                    # total_reward += reward.item()
-                    inner_state, prev_weight, realtime_outer_action  = next_inner_state, next_prev_weight, next_outer_action
+                    # 更新状态
+                    inner_state, prev_weight, realtime_outer_action = (
+                        next_inner_state,
+                        next_prev_weight,
+                        next_outer_action,
+                    )
                     outer_ssm_hidden, inner_ssm_hidden = next_outer_ssm_hidden, next_inner_ssm_hidden
-                    # ---------- outer horizon 或 牛熊反转：只重置 outer_action，不更新 outer ----------
+
+                    # ---------- outer horizon：只重置 outer_action ----------
                     if step == self.T:
                         outer_state = next_outer_state
                         step = 0
-                        # 外层决策（无梯度，不按 sign）
                         with torch.no_grad():
                             realtime_outer_action = self.agent.select_outer_action(
                                 outer_state, outer_ssm_hidden
@@ -269,39 +385,72 @@ class InnerTraining:
                 f"Avg Steps: {avg_steps:.1f}"
             )
 
+            # 每个 epoch 保存一份 checkpoint
             model_path = os.path.join(self.dir_path, f'inner_retrained_model-{ep}.pth')
             self.agent.save_model(model_path)
             self.logger.info(f"模型已保存到: {model_path}")
 
+            # ===== 在验证集上评估当前 Inner 模型表现 =====
+            val_result = self._eval_inner_on_env(val_env)
+            val_sharpe = (
+                float(val_result["sharpe"].item())
+                if isinstance(val_result["sharpe"], torch.Tensor)
+                else float(val_result["sharpe"])
+            )
+            self.logger.info(
+                f"[InnerTraining][Val] Episode {ep + 1}/{self.args.inner_train_episodes} | "
+                f"val_sharpe={val_sharpe:.4f} | "
+                f"val_final_value={val_result['final_value']:.2f} | "
+                f"val_return={val_result['total_return']:.2%}"
+            )
+
+            # 更新验证集最优模型
+            if val_sharpe > best_val_sharpe:
+                best_val_sharpe = val_sharpe
+                best_val_epoch = ep + 1
+                self.agent.save_model(best_val_model_path)
+                self.logger.info(
+                    f"[InnerTraining][ValBest] 更新最优 inner 模型: "
+                    f"epoch={best_val_epoch}, val_sharpe={best_val_sharpe:.4f}, "
+                    f"保存到 {best_val_model_path}"
+                )
+
+        # 训练结束日志
+        self.logger.info(
+            f"[InnerTraining][Train Finished] best_val_epoch={best_val_epoch}, "
+            f"best_val_sharpe={best_val_sharpe:.4f}, "
+            f"best_val_model_path={best_val_model_path}"
+        )
+
         # --- 画训练过程的曲线 ---
         pic_path = os.path.join(self.dir_path, 'training_history.png')
         window_size = config.days
-        smoothed_value_history = np.convolve(
-            value_history, np.ones(window_size) / window_size, mode='valid'
-        )
-        smoothed_epi = list(range(window_size, len(value_history) + 1))
-        smoothed_reward_history = np.convolve(
-            reward_history, np.ones(window_size) / window_size, mode='valid'
-        )
-        smoothed_epi_reward = list(range(window_size, len(reward_history) + 1))
+        if len(value_history) >= window_size:
+            smoothed_value_history = np.convolve(
+                value_history, np.ones(window_size) / window_size, mode='valid'
+            )
+            smoothed_epi = list(range(window_size, len(value_history) + 1))
+            smoothed_reward_history = np.convolve(
+                reward_history, np.ones(window_size) / window_size, mode='valid'
+            )
+            smoothed_epi_reward = list(range(window_size, len(reward_history) + 1))
 
-        plt.figure(figsize=(18, 6))
-        plt.subplot(1, 2, 1)
-        plt.plot(smoothed_epi, smoothed_value_history, label='Smoothed Portfolio Value')
-        plt.title("Portfolio Value History (Inner Training)")
-        plt.xlabel("Batch")
-        plt.legend()
-        plt.subplot(1, 2, 2)
-        plt.plot(smoothed_epi_reward, smoothed_reward_history, label='Raw Reward')
-        plt.title("Reward History (Inner Training)")
-        plt.xlabel("Batch")
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(pic_path)
-        plt.close()
+            plt.figure(figsize=(18, 6))
+            plt.subplot(1, 2, 1)
+            plt.plot(smoothed_epi, smoothed_value_history, label='Smoothed Portfolio Value')
+            plt.title("Portfolio Value History (Inner Training)")
+            plt.xlabel("Batch")
+            plt.legend()
+            plt.subplot(1, 2, 2)
+            plt.plot(smoothed_epi_reward, smoothed_reward_history, label='Raw Reward')
+            plt.title("Reward History (Inner Training)")
+            plt.xlabel("Batch")
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(pic_path)
+            plt.close()
 
     # ===================== Inner 测试：outer/inner 都不按 sign 分支 =====================
-
     def run_test(self):
         """测试模式运行（单一 inner actor + 单一 outer 接口）"""
         portfolio_values = []
@@ -343,7 +492,7 @@ class InnerTraining:
                     else:
                         # ---------- 后续 inner 决策 ----------
                         action = self.agent.select_inner_action(
-                            inner_state,inner_ssm_hidden,realtime_outer_action, prev_weight
+                            inner_state, inner_ssm_hidden, realtime_outer_action, prev_weight
                         )
 
                         (next_outer_state,
@@ -356,10 +505,13 @@ class InnerTraining:
                          info) = self.env.test_step(action, realtime_outer_action)
                         step += 1
 
-                    inner_state, prev_weight, realtime_outer_action = next_inner_state, next_prev_weight, next_outer_action
+                    inner_state, prev_weight, realtime_outer_action = (
+                        next_inner_state,
+                        next_prev_weight,
+                        next_outer_action,
+                    )
                     outer_ssm_hidden, inner_ssm_hidden = next_outer_ssm_hidden, next_inner_ssm_hidden
 
-                    # outer horizon 或 牛熊反转：只在这里用 sign 判一下是否重置
                     if step == self.T:
                         outer_state = next_outer_state
                         step = 0
@@ -397,45 +549,39 @@ class InnerTraining:
             )
 
     def run(self, outer_model_path: str = None):
-        """执行完整的训练和/或测试流程：先加载 Outer 模型训练 Inner，再在测试集回测 Inner。"""
+        """
+        完整流程：
+        1）加载 OuterTraining 验证集最优模型；
+        2）在 train_env 上训练 Inner，并在 val_env 上选取最优 Inner；
+        3）在 test_env 上用最优 Inner 回测。
+        """
         action_path = os.path.join(self.dir_path, 'actions')
         if not os.path.exists(action_path):
             os.makedirs(action_path)
 
-        # # ===== 1. 训练 Inner（加载 OuterTraining 的网络权重） =====
-        # self.args.mode = 'train'
-        # self.env = self.create_env(
-        #     mode='train',
-        #     start_date=config.train_start_date,
-        #     end_date=config.train_end_date,
-        # )
-        # action_dim = self.env.action_dim
-        # self.agent = self.create_agent(
-        #     action_dim=action_dim,
-        #     agent_type=self.args.agent_type,
-        #     feature_extractor=self.args.feature_extractor
-        # )
-        #
-        # # 如果外层模型路径未显式给出，则使用默认路径（与 OuterTraining.save_dir 对齐）
-        # if outer_model_path is None:
-        #     default_outer_dir = "./runs_outer_only"
-        #     default_outer_ckpt = "outer_only_epoch3.pth"
-        #     outer_model_path = os.path.join(default_outer_dir, default_outer_ckpt)
-        #
-        # self.logger.info(f"[InnerTraining] 使用外层模型路径: {outer_model_path}")
-        # if not os.path.exists(outer_model_path):
-        #     self.logger.error(f"[InnerTraining] 找不到外层模型文件: {outer_model_path}，终止 Inner 训练。")
-        # else:
-        #     # 调用内层训练逻辑（内部会 load_outer_models 并冻结 outer）
-        #     self.run_train(outer_model_path)
-
-        # ===== 2. 使用训练好的 Inner 模型在测试集回测 =====
-        self.args.mode = 'test'
-        self.env = self.create_env(
+        # ===== 构建 train / val / test 环境 =====
+        train_env = self.create_env(
+            mode='train',
+            start_date=config.train_start_date,
+            end_date=config.train_end_date,
+            sub_dir="train",
+        )
+        val_env = self.create_env(
+            mode='test',
+            start_date=config.valid_start_date,
+            end_date=config.valid_end_date,
+            sub_dir="val",
+        )
+        test_env = self.create_env(
             mode='test',
             start_date=config.test_start_date,
             end_date=config.test_end_date,
+            sub_dir="test",
         )
+
+        # ===== 1. 训练 Inner（加载 OuterTraining 的网络权重） =====
+        self.args.mode = 'train'
+        self.env = train_env
         action_dim = self.env.action_dim
         self.agent = self.create_agent(
             action_dim=action_dim,
@@ -443,11 +589,34 @@ class InnerTraining:
             feature_extractor=self.args.feature_extractor
         )
 
-        # 默认加载第 0 轮保存的内层模型进行测试
-        inner_ckpt = os.path.join(self.dir_path, 'inner_retrained_model-1.pth')
+        # 如果外层模型路径未显式给出，则使用 OuterTraining 里保存的验证集最优模型
+        if outer_model_path is None:
+            default_outer_dir = os.path.join(self.cun_path, "runs_outer_only")
+            default_outer_ckpt = "outer_only_best_val.pth"
+            outer_model_path = os.path.join(default_outer_dir, default_outer_ckpt)
+
+        self.logger.info(f"[InnerTraining] 使用外层模型路径: {outer_model_path}")
+        if not os.path.exists(outer_model_path):
+            self.logger.error(f"[InnerTraining] 找不到外层模型文件: {outer_model_path}，终止 Inner 训练。")
+            return
+        else:
+            # 调用内层训练逻辑（内部会 load_outer_models 并冻结 outer）
+            self.run_train(outer_model_path, train_env, val_env)
+
+        # ===== 2. 使用验证集最优 Inner 模型在测试集回测 =====
+        self.args.mode = 'test'
+        self.env = test_env
+        action_dim = self.env.action_dim
+        self.agent = self.create_agent(
+            action_dim=action_dim,
+            agent_type=self.args.agent_type,
+            feature_extractor=self.args.feature_extractor
+        )
+
+        inner_ckpt = os.path.join(self.dir_path, 'inner_only_best_val.pth')
         if os.path.exists(inner_ckpt):
             self.agent.load_model(inner_ckpt, training=False)
-            self.logger.info(f"[InnerTraining] 成功加载内层模型进行测试: {inner_ckpt}")
+            self.logger.info(f"[InnerTraining] 成功加载验证集最优 Inner 模型进行测试: {inner_ckpt}")
             self.run_test()
         else:
             self.logger.error(f"[InnerTraining] 测试模型未找到: {inner_ckpt}")
@@ -455,7 +624,11 @@ class InnerTraining:
 
 # 主函数接口
 def Inner_RL(cun_path, logger):
-    # 假设你要用 outer_only_epoch3.pth 做 inner 的 teacher
-    outer_ckpt = "./runs_outer_only/outer_only_epoch3.pth"
+    """
+    Inner 强化学习入口。
+    默认使用 OuterTraining 在验证集上选出的最优 outer 模型：
+        {cun_path}/runs_outer_only/outer_only_best_val.pth
+    """
+    outer_ckpt = os.path.join(cun_path, "runs_outer_only", "outer_only_best_val.pth")
     rl_trading = InnerTraining(cun_path, logger)
     rl_trading.run(outer_ckpt)

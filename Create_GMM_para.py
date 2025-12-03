@@ -9,6 +9,8 @@ from SSM_model import (
     SwitchingSSM,
     causal_rolling_normalize,
     infer_online_gamma_asset,
+    main as train_ssm,  # ⭐ 新增：训练入口
+
 )
 try:
     import utils.config as config
@@ -75,13 +77,23 @@ def plot_cumret_with_sigma_regime(dates, y, mix_pi_1, threshold, outpath):
         plt.show()
 
 def load_best_model(ckpt_path: str, x_dim: int, K: int, num_assets: int, device: torch.device):
-    """按 SSM_model.py 里的结构创建模型并加载最优权重"""
-    m = SwitchingSSM(
-        x_dim=x_dim, h_dim=32, K=K, num_assets=num_assets,
-        asset_emb_dim=8,
-        kappa_sticky=2.0
-    ).to(device)
+    """按 ckpt 中保存的超参数构建模型并加载最优权重"""
     ck = torch.load(ckpt_path, map_location=device)
+    hps = ck.get("hyperparams", {})
+
+    h_dim         = int(hps.get("hidden_dim", 32))
+    asset_emb_dim = int(hps.get("asset_emb_dim", 8))
+    kappa_sticky  = float(hps.get("kappa_sticky", 2.0))
+
+    m = SwitchingSSM(
+        x_dim=x_dim,
+        h_dim=h_dim,
+        K=K,
+        num_assets=num_assets,
+        asset_emb_dim=asset_emb_dim,
+        kappa_sticky=kappa_sticky,
+    ).to(device)
+
     # 兼容两种保存风格
     state = ck["model_state"] if "model_state" in ck else ck
     m.load_state_dict(state, strict=False)
@@ -154,78 +166,159 @@ def dump_one_asset(cun_path, csv_path: str, model: SwitchingSSM, asset_id: int, 
         hidden_path,
     )
 
-    # # 在线（因果）推断：返回 (T,K) 的 gamma/mu/sigma
-    # gamma, labels, mu, sigma = infer_online_gamma_asset(
-    #     model, X_all, y_all, asset_id, device, bull_bear=None, return_mu_sigma=True
-    # )
-    # # 数值安全
-    # sigma = np.maximum(sigma, sigma_floor)
-    #
-    # # 写回到 df：按 idx_all 对齐
-    # out = df.copy()
-    # # 先清理旧列（避免重复写入）
-    # for pref in ["mix_pi_", "mix_mu_", "mix_sigma_"]:
-    #     for k in range(1, K+1):
-    #         col = f"{pref}{k}"
-    #         if col in out.columns: out.drop(columns=[col], inplace=True)
-    #
-    # gdf = pd.DataFrame(index=idx_all)
-    # # 写入 y（log-return）
-    # gdf["ssm_y"] = y_all.reshape(-1)
-    #
-    # for k in range(K):
-    #     gdf[f"mix_pi_{k+1}"]    = gamma[:, k]
-    #     gdf[f"mix_mu_{k+1}"]    = mu[:, k]
-    #     gdf[f"mix_sigma_{k+1}"] = sigma[:, k]
-    #
-    # # 合并（只覆盖 idx_all 范围）
-    # out.loc[idx_all, gdf.columns] = gdf.values
-    # fig_path = os.path.join(
-    #     cun_path,
-    #     os.path.basename(csv_path).replace(".csv", "_regime.png")
-    # )
-    #
-    # plot_cumret_with_sigma_regime(
-    #     dates=idx_all,
-    #     y=y_all,
-    #     mix_pi_1=gdf['mix_pi_1'],
-    #     threshold=0.5,  # 阈值可调，比如 0.4 / 0.6
-    #     outpath=fig_path,
-    # )
-    #
-    # # 保存；默认就地覆盖（你也可以改成 *_with_gmm.csv 以便保留原文件）
-    # save_path = os.path.join(cun_path, os.path.basename(csv_path))
-    # out.to_csv(save_path, date_format="%Y-%m-%d")
-    # return save_path
+    # 在线（因果）推断：返回 (T,K) 的 gamma/mu/sigma
+    gamma, labels, mu, sigma = infer_online_gamma_asset(
+        model, X_all, y_all, asset_id, device, bull_bear=None, return_mu_sigma=True
+    )
+    # 数值安全
+    sigma = np.maximum(sigma, sigma_floor)
 
-def main():
+    # 写回到 df：按 idx_all 对齐
+    out = df.copy()
+    # 先清理旧列（避免重复写入）
+    for pref in ["mix_pi_", "mix_mu_", "mix_sigma_"]:
+        for k in range(1, K+1):
+            col = f"{pref}{k}"
+            if col in out.columns: out.drop(columns=[col], inplace=True)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    stock_file = 'utils/SH_pool.txt'
-    data_dir   = 'Dataset/沪深数据/feature_abk_abk'
-    ckpt       = 'ssm_multi_outputs_hushen/best_multi.pth'
-    cun_path = 'Dataset/沪深数据/feature_gmm'
-    os.makedirs(cun_path, exist_ok=True)
-    K = 2
-    sigma_floor = 1e-14
-    # 先预读一只资产，确定 x_dim
+    gdf = pd.DataFrame(index=idx_all)
+    # 写入 y（log-return）
+    gdf["ssm_y"] = y_all.reshape(-1)
+
+    for k in range(K):
+        gdf[f"mix_pi_{k+1}"]    = gamma[:, k]
+        gdf[f"mix_mu_{k+1}"]    = mu[:, k]
+        gdf[f"mix_sigma_{k+1}"] = sigma[:, k]
+
+    # 合并（只覆盖 idx_all 范围）
+    out.loc[idx_all, gdf.columns] = gdf.values
+    fig_path = os.path.join(
+        cun_path,
+        os.path.basename(csv_path).replace(".csv", "_regime.png")
+    )
+
+    plot_cumret_with_sigma_regime(
+        dates=idx_all,
+        y=y_all,
+        mix_pi_1=gdf['mix_pi_1'],
+        threshold=0.5,  # 阈值可调，比如 0.4 / 0.6
+        outpath=fig_path,
+    )
+
+    # 保存；默认就地覆盖（你也可以改成 *_with_gmm.csv 以便保留原文件）
+    save_path = os.path.join(cun_path, os.path.basename(csv_path))
+    out.to_csv(save_path, date_format="%Y-%m-%d")
+    return save_path
+
+def run_ssm_gmm_pipeline(
+    stock_file: str,
+    data_dir: str,
+    out_dir_model: str,
+    out_dir_gmm: str,
+    hyperparam_grid: dict | None = None,
+    K: int = 2,
+    sigma_floor: float = 1e-14,
+    device_str: str = "cuda",
+):
+    """
+    一条龙 pipeline：
+      1) 用 stock_file + data_dir 构造 csv_paths
+      2) 调用 SSM_model.main(...) 训练 SSM + 网格搜索，保存 best_multi.pth 到 out_dir_model
+      3) 加载 best_multi.pth，对每只资产：
+         - 因果归一化
+         - 在线推断得到 mix_pi_k / mix_mu_k / mix_sigma_k
+         - 写回到 out_dir_gmm 目录下的 CSV
+         - 同时保存 SSM 隐状态 .pt 文件
+    """
+    device = torch.device(device_str if torch.cuda.is_available() else "cpu")
+    # ---------- 1. 股票池 & csv_paths ----------
     with open(stock_file) as f:
         codes = [line.strip() for line in f if line.strip()]
-    assert len(codes) > 0
+    if len(codes) == 0:
+        raise ValueError(f"股票池 {stock_file} 为空")
+
+    csv_paths = [os.path.join(data_dir, f"{code}.csv") for code in codes]
+
+    # ---------- 2. 训练多资产 SSM（含超参搜索），保存 best_multi.pth ----------
+    if hyperparam_grid is None:
+        # 默认搜索空间，你可以按需要调整
+        hyperparam_grid = {
+            "stride":        [8],
+            "hidden_dim":    [32],
+            "asset_emb_dim": [4, 8, 16],
+            "kappa_sticky":  [1.0, 2.0, 4.0],
+            "lambda_switch": [0.3, 1.0],
+        }
+
+    print("[Pipeline] Start training SSM with grid search ...")
+    train_ssm(
+        csv_paths,
+        feature_cols=FEATURE_NAMES,
+        out_dir=out_dir_model,
+        device_str=device_str,
+        hyperparam_grid=hyperparam_grid,
+    )
+    ckpt_path = os.path.join(out_dir_model, "best_multi.pth")
+    print(f"[Pipeline] Finished training. Best ckpt = {ckpt_path}")
+
+    # ---------- 3. 用 best_multi.pth 生成 GMM 参数并写回 ----------
+    os.makedirs(out_dir_gmm, exist_ok=True)
+
+    # 3.1 从任意一只资产确定 x_dim
     sample_csv = os.path.join(data_dir, f"{codes[0]}.csv")
     df0 = pd.read_csv(sample_csv, parse_dates=["Date"], index_col="Date").sort_index()
     feat_cols = FEATURE_NAMES
     X0, _, _ = causal_rolling_normalize(df0, feat_cols, window=OUTER_WIN)
     x_dim = X0.shape[1]
 
-    # 构建模型并加载权重
-    model = load_best_model(ckpt, x_dim=x_dim, K=K, num_assets=len(codes), device=device)
+    # 3.2 构建模型并加载最优权重
+    model = load_best_model(
+        ckpt_path,
+        x_dim=x_dim,
+        K=K,
+        num_assets=len(codes),
+        device=device,
+    )
 
-    # 逐资产推断并写回
+    # 3.3 逐资产推断并写回
     for aid, code in enumerate(codes):
         csv = os.path.join(data_dir, f"{code}.csv")
-        save_path = dump_one_asset(cun_path, csv, model, aid, device, feat_cols, sigma_floor, K)
-        print(f"[OK] {code}: 写回 {save_path}")
+        save_path = dump_one_asset(
+            out_dir_gmm,
+            csv,
+            model,
+            aid,
+            device,
+            feat_cols,
+            sigma_floor,
+            K,
+        )
+        print(f"[Pipeline] {code}: 写回 {save_path}")
 
-if __name__ == "__main__":
-    main()
+def GMM_pipeline(KD_path: str):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    stock_file = config.dataset['stocks_path']
+    data_dir   = config.dataset['data_SSM_path']
+    out_dir_model       = os.path.join(KD_path,'SSM')
+    out_dir_gmm = config.dataset['data_path']
+
+    hyperparam_grid = {
+        "stride":        [8],
+        "hidden_dim":    [32],
+        "asset_emb_dim": [4, 8, 16],
+        "kappa_sticky":  [1.0, 2.0, 4.0],
+        "lambda_switch": [0.3, 1.0],
+    }
+
+    run_ssm_gmm_pipeline(
+        stock_file=stock_file,
+        data_dir=data_dir,
+        out_dir_model=out_dir_model,
+        out_dir_gmm=out_dir_gmm,
+        hyperparam_grid=hyperparam_grid,
+        K=2,
+        sigma_floor=1e-14,
+        device_str="cuda",
+    )
+
+
