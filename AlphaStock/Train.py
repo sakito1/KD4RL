@@ -152,33 +152,18 @@ class alphastock_main:
                 self.logger.info(f"Epoch {epoch}, Batch {i}, Loss: {loss.item()}")
 
             # ======== 每个 epoch 结束以后：仅用验证集 Sharpe 选模型 ========
-            if self.valid_step_list is not None and len(self.valid_step_list) > 0:
-                val_sharpe = self.validate()
-                self.logger.info(f"[Epoch {epoch}] 验证集 Sharpe: {val_sharpe:.4f}")
-                if val_sharpe > self.best_val_sharpe:
-                    self.best_val_sharpe = val_sharpe
-                    self.best_epoch = epoch
-                    best_path = os.path.join(self.cun_file, 'best_model.pth')
-                    torch.save(self.model.state_dict(), best_path)
-                    self.logger.info(f"验证集 Sharpe 提升，保存当前最优模型到: {best_path}")
-            else:
-                # 没有验证集：按 epoch 保存，最后用最后一个模型做测试
-                epoch_path = os.path.join(self.cun_file, f'model_{epoch}.pth')
-                torch.save(self.model.state_dict(), epoch_path)
-                self.logger.info(f"未配置验证集，保存当前 epoch 模型: {epoch_path}")
+            val_sharpe = self.validate()
+            self.logger.info(f"[Epoch {epoch}] 验证集 Sharpe: {val_sharpe:.4f}")
+            if val_sharpe > self.best_val_sharpe:
+                self.best_val_sharpe = val_sharpe
+                self.best_epoch = epoch
+                best_path = os.path.join(self.cun_file, 'best_model.pth')
+                torch.save(self.model.state_dict(), best_path)
+                self.logger.info(f"验证集 Sharpe 提升，保存当前最优模型到: {best_path}")
+            # 没有验证集：按 epoch 保存，最后用最后一个模型做测试
+            epoch_path = os.path.join(self.cun_file, f'model_{epoch}.pth')
+            torch.save(self.model.state_dict(), epoch_path)
 
-        # ======== 训练结束：加载最优模型，在测试集回测 ========
-        if self.best_epoch >= 0:
-            best_path = os.path.join(self.cun_file, 'best_model.pth')
-            self.logger.info(f"训练结束，加载验证集最优模型（epoch={self.best_epoch}）进行测试: {best_path}")
-            self.model.load_state_dict(torch.load(best_path, map_location=self.device))
-        else:
-            # 没有验证集的情况：使用最后一个 epoch 的权重
-            last_path = os.path.join(self.cun_file, f'model_{self.num_epoch - 1}.pth')
-            self.logger.info(f"未使用验证集，加载最后一个 epoch 模型进行测试: {last_path}")
-            self.model.load_state_dict(torch.load(last_path, map_location=self.device))
-
-        self.test()
 
     # ====================== 验证：仅用于模型选择 ======================
     def validate(self):
@@ -241,8 +226,20 @@ class alphastock_main:
         return sharpe
 
     def test(self):
-        # self.model = LSTMDRL(**self.model_param).to(self.device)
-        # self.model.load_state_dict(torch.load(os.path.join(self.cun_file, 'model.pth')))
+        # # ======== 训练结束：加载最优模型，在测试集回测 ========
+        # if self.best_epoch >= 0:
+        #     best_path = os.path.join(self.cun_file, 'best_model.pth')
+        #     self.logger.info(f"训练结束，加载验证集最优模型（epoch={self.best_epoch}）进行测试: {best_path}")
+        #     self.model.load_state_dict(torch.load(best_path, map_location=self.device))
+        # else:
+        #     # 没有验证集的情况：使用最后一个 epoch 的权重
+        #     last_path = os.path.join(self.cun_file, f'model_{self.num_epoch - 1}.pth')
+        #     self.logger.info(f"未使用验证集，加载最后一个 epoch 模型进行测试: {last_path}")
+        #     self.model.load_state_dict(torch.load(last_path, map_location=self.device))
+        # TODO: 单测
+        model_path = os.path.join(self.cun_file, f'model_3.pth')
+        self.logger.info(f"模型进行测试: {model_path}")
+        self.model.load_state_dict(torch.load(model_path, map_location=self.device))
         self.model.eval()
         # self.test_step_list为测试的时间步开始列表
         test_input = self.generate_input(self.test_step_list).to(self.device)
@@ -369,74 +366,139 @@ class alphastock_main:
             save_path=f"{self.cun_file}/combined.png"
         )
 
-    def get_train_index( self, start_date_str, end_date_str):
+    def get_train_index(self, start_date_str, end_date_str):
         """
-        输入日期字符串，返回对应在 all_dates 中的索引
+        训练集索引生成：
+        - 样本起点 day 需要有足够的回看窗口：day >= look_back
+        - 样本内部要往后走 num_steps * step_size 天，不能越界
         """
         start = pd.to_datetime(start_date_str)
         end = pd.to_datetime(end_date_str)
 
+        # -------- 1. 找日期对应的原始索引 --------
         try:
-            start_index=self.all_dates.index(start)
-            end_index=self.all_dates.index(end)
-
+            start_index = self.all_dates.index(start)
         except ValueError:
-            if  start < self.all_dates[0]:
-                self.logger.info(f"日期 {start_date_str} 太小，start_date={self.all_dates[0]}！")
+            if start < self.all_dates[0]:
+                self.logger.info(
+                    f"[get_train_index] 起始日期 {start_date_str} < 数据开始 {self.all_dates[0]}，截断为数据开始。")
                 start_index = 0
             elif start > self.all_dates[-1]:
-                self.logger.info(f"日期 {start_date_str} 太大, 无法生成数据集")
-                return
+                self.logger.info(
+                    f"[get_train_index] 起始日期 {start_date_str} > 数据结束 {self.all_dates[-1]}，无法生成训练集。")
+                return []
             else:
-                self.logger.info(f"异常报错：{start_date_str}")
-                return
+                self.logger.info(f"[get_train_index] 起始日期 {start_date_str} 在 all_dates 中找不到，检查日期格式。")
+                return []
 
+        try:
+            end_index = self.all_dates.index(end)
+        except ValueError:
             if end < self.all_dates[0]:
-                self.logger.info(f"日期 {end_date_str} 太小，无法生成数据集！")
-                return
+                self.logger.info(
+                    f"[get_train_index] 结束日期 {end_date_str} < 数据开始 {self.all_dates[0]}，无法生成训练集。")
+                return []
             elif end > self.all_dates[-1]:
-                self.logger.info(f"日期 {end_date_str} 太大, end_date={self.all_dates[-1]}！")
-                end_index = len(self.all_dates)-1
+                self.logger.info(
+                    f"[get_train_index] 结束日期 {end_date_str} > 数据结束 {self.all_dates[-1]}，截断为数据结束。")
+                end_index = len(self.all_dates) - 1
             else:
-                self.logger.info(f"异常报错：{end_date_str}")
-                return
-        finally:
-            if start_index + self.look_back < len(self.all_dates):
-                start_index = start_index + self.look_back # 表示样本起始位置
-            else:
-                return
-            if end_index - self.step_size*self.num_steps > start_index:
-                end_index = end_index - self.step_size*self.num_steps
-            else:
-                return
-            return list(range(start_index, end_index+1))
+                self.logger.info(f"[get_train_index] 结束日期 {end_date_str} 在 all_dates 中找不到，检查日期格式。")
+                return []
 
-    # 生成测试集每一个step的开头索引
-    def get_test_index( self, start_date_str, end_date_str):
+        # -------- 2. 考虑 look_back 和 trajectory 长度 --------
+        # day 作为样本起点时，需要 day >= look_back 才能取到完整回看窗口
+        effective_start = max(start_index, self.look_back)
+
+        # 训练中，每个样本内部会从 day 开始，往后走 num_steps 个点，每次 step_size
+        # 最远用到 day + step_size * num_steps
+        max_traj_span = self.step_size * self.num_steps
+        effective_end = min(end_index - max_traj_span, len(self.all_dates) - 1)
+
+        if effective_end < effective_start:
+            self.logger.info(
+                f"[get_train_index] 区间 {start_date_str} ~ {end_date_str} 在 "
+                f"look_back={self.look_back}, num_steps={self.num_steps}, "
+                f"step_size={self.step_size} 约束下无有效训练样本。"
+            )
+            return []
+
+        sample_list = list(range(effective_start, effective_end + 1))
+        self.logger.info(
+            f"[get_train_index] 训练样本起点索引范围: [{effective_start}, {effective_end}], "
+            f"样本数={len(sample_list)}, 日期 {self.all_dates[effective_start]} ~ {self.all_dates[effective_end]}"
+        )
+        return sample_list
+
+    # 生成验证 / 测试集每一个 step 的起始索引
+    def get_test_index(self, start_date_str, end_date_str):
         """
-        输入日期字符串，返回对应在 all_dates 中的索引
+        输入日期字符串，返回：
+          - step_list: 用于 generate_input(...) 的起始 day 索引列表
+          - dates:     对应价格/权重序列的日期索引（从第一个可用 day 开始）
+
+        约束：
+        - 用作 step 的 day 必须满足 day >= look_back，保证
+          window = features[:, day - look_back : day, :] 存在。
+        - step 之间间隔为 self.step_size。
         """
         start = pd.to_datetime(start_date_str)
         end = pd.to_datetime(end_date_str)
 
+        # -------- 1. 找日期对应的原始索引 --------
         try:
-            start_index=self.all_dates.index(start)
-            end_index=self.all_dates.index(end)
+            start_index = self.all_dates.index(start)
+        except ValueError:
+            if start < self.all_dates[0]:
+                self.logger.info(
+                    f"[get_test_index] 起始日期 {start_date_str} < 数据开始 {self.all_dates[0]}，截断为数据开始。")
+                start_index = 0
+            elif start > self.all_dates[-1]:
+                self.logger.info(
+                    f"[get_test_index] 起始日期 {start_date_str} > 数据结束 {self.all_dates[-1]}，无法生成 step_list。")
+                return [], []
+            else:
+                self.logger.info(f"[get_test_index] 起始日期 {start_date_str} 在 all_dates 中找不到，检查日期格式。")
+                return [], []
 
+        try:
+            end_index = self.all_dates.index(end)
         except ValueError:
             if end < self.all_dates[0]:
-                self.logger.info(f"日期 {end_date_str} 太小，无法生成数据集！")
-                return
+                self.logger.info(
+                    f"[get_test_index] 结束日期 {end_date_str} < 数据开始 {self.all_dates[0]}，无法生成 step_list。")
+                return [], []
             elif end > self.all_dates[-1]:
-                self.logger.info(f"日期 {end_date_str} 太大, end_date={self.all_dates[-1]}！")
-                end_index = len(self.all_dates)-1
-
+                self.logger.info(
+                    f"[get_test_index] 结束日期 {end_date_str} > 数据结束 {self.all_dates[-1]}，截断为数据结束。")
+                end_index = len(self.all_dates) - 1
             else:
-                self.logger.info(f"异常报错：{end_date_str}")
-                return
-        finally:
-            return list(range(start_index, end_index + 1, self.step_size))\
-                , self.all_dates[start_index:end_index+1]
+                self.logger.info(f"[get_test_index] 结束日期 {end_date_str} 在 all_dates 中找不到，检查日期格式。")
+                return [], []
+
+        # -------- 2. 考虑 look_back：day 必须 >= look_back --------
+        # 原始数据从 2000-04-07 开始时：
+        #   - index(2000-04-07) = 0
+        #   - 第一个满足 day >= look_back=240 的 day ≈ 2001 年某个交易日
+        effective_start = max(start_index, self.look_back)
+        effective_end = end_index
+
+        if effective_end < effective_start:
+            self.logger.info(
+                f"[get_test_index] 区间 {start_date_str} ~ {end_date_str} 在 "
+                f"look_back={self.look_back} 约束下无有效 step。"
+            )
+            return [], []
+
+        # 按 step_size 生成 step_list
+        step_list = list(range(effective_start, effective_end + 1, self.step_size))
+        dates = self.all_dates[effective_start:effective_end + 1]
+
+        self.logger.info(
+            f"[get_test_index] step 索引范围: [{effective_start}, {effective_end}], "
+            f"step 数={len(step_list)}, 日期 {dates[0]} ~ {dates[-1]}"
+        )
+        return step_list, dates
 
     def _normalize_window(self, window: np.ndarray) -> np.ndarray:
         """
@@ -487,5 +549,5 @@ class alphastock_main:
 # 原函数接口保持不变
 def Alpha_stock(cun_path, logger):
     rl_trading = alphastock_main(cun_path, logger)
-    rl_trading.train()
-    # rl_trading.test()
+    # rl_trading.train()
+    rl_trading.test()

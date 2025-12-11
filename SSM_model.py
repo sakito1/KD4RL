@@ -624,7 +624,9 @@ def main(csv_paths,
     # ---------- 1. 多资产读取 & 标准化 & 切 train/val/test ----------
     for a, csv_path in enumerate(csv_paths):
         df = pd.read_csv(csv_path, parse_dates=[date_col], index_col=date_col).sort_index()
-        df = df[(df.index >= train_start_date) & (df.index <= test_end_date)]
+
+        # todo:获取时间区间
+        df = df[(df.index >= val_start_date) & (df.index <= test_end_date)]
 
         if feature_cols is None:
             feat_cols = [c for c in df.columns if c != "adjopen"]

@@ -188,7 +188,7 @@ class OuterActor(nn.Module):
             nn.Tanh())
 
 
-    def forward(self, outer_input, outer_ssm_input):
+    def forward(self, outer_input, outer_ssm_input, inner_train = False):
         asset_features = self.asset_lstm(outer_input)  # [B, N, H1]
         # asset_features = torch.concat([asset_features, outer_ssm_input[:,:,-1,:].squeeze(2)], -1)
         # 使用CAAN或其他方式获取特征
@@ -196,7 +196,12 @@ class OuterActor(nn.Module):
         # 假设caan的输出是 [B, N, H2]
         processed_features = self.caan(asset_features)  # [B, N, H2]
         scores = self.mean_layer(torch.concat([processed_features, outer_ssm_input[:,:,-1,:].squeeze(2)], -1)).squeeze(-1)  # [B, N]
-
+        if inner_train == True:
+            # 只在训练且指定了噪声时加扰动
+            eps = torch.randn_like(scores)
+            scores = scores + 0.5 * eps
+        else:
+            scores = scores
         # 计算买卖目标
         top_val, top_indices = torch.topk(scores, k=self.trade_num)
 

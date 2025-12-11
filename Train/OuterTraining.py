@@ -394,7 +394,6 @@ class OuterTraining:
                 outer_optim.step()
 
             pbar.close()
-
             mean_epoch_sharpe = sum(epoch_sharpes) / max(len(epoch_sharpes), 1)
             self.logger.info(
                 f"[Epoch {epoch}/{num_epochs}] train_mean_sharpe = {mean_epoch_sharpe:.4f}"
@@ -540,7 +539,8 @@ class OuterTraining:
 
                 # 是否调仓：segment MDD 或 max_hold 触发
                 if day < last_ratio_idx:
-                    need_rebalance = (mdd_seg >= mdd_thresh) | (hold_len >= max_hold)
+                    # need_rebalance = (mdd_seg >= mdd_thresh) | (hold_len >= max_hold)
+                    need_rebalance = (hold_len >= max_hold)
                 else:
                     need_rebalance = torch.tensor(False, device=self.device)
 
@@ -641,7 +641,7 @@ def Outer_rl(cun_path,logger):
     # )
 
     # ② 使用验证集最优模型，在测试集上回测
-    best_model_path = os.path.join(save_dir, "outer_only_best_val.pth")
+    best_model_path = os.path.join(save_dir, "outer_only_epoch9.pth")
     rl_trading.backtest_outer_like_hier_test(
         model_path=best_model_path,
         mdd_thresh=0.05,

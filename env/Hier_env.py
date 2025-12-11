@@ -88,11 +88,13 @@ class Hier_Env(gym.Env):
         self.transaction_costs = []  # 交易成本历史
         self.features = np.concatenate((data_tensor, days_feature), axis=2)
         self.start_pos = self.get_date_index(self.start_date)
+        # 获取起始位置
+        self.start_pos = max(self.start_pos, outer_window, inner_window)
         self.end_pos = self.get_date_index(self.end_date)
-        self.num_days = self.end_pos - self.start_pos  # 总天数
+        self.num_days = self.end_pos - self.start_pos  # 决策总天数
         self.num_stocks = len(self.stocks)
         # 打印数据形状信息
-        self.logger.info(f"环境加载资产数据：价格形状 {prices.shape}, 使用总天数 {self.num_days}")
+        self.logger.info(f"环境加载资产数据：价格形状 {prices.shape}, 决策总天数 {self.num_days}")
         # 初始化动作空间和观测空间
         self.action_dim = self.num_stocks  # 现金+股票权重
 
@@ -109,16 +111,16 @@ class Hier_Env(gym.Env):
         self.outer_window_stds = torch.zeros((num_stocks, total_days, num_feats),
                                              dtype=torch.float32, device=self.device)
 
-        # 从0开始，一直到所有的训练时长
+        # 从0开始，一直到所有的训练时长，240表示决策时点
         for t in range(self.outer_window, total_days):
             start = t - self.outer_window
             window = self.features[:, start:t, :]  # (N_assets, window_size, N_feats), 240取到0到239共240天
             self.outer_window_means[:, t-1, :] = window.mean(dim=1)
             self.outer_window_stds[:, t-1, :] = window.std(dim=1) + 1e-8  # 防止除零
 
-        # TODO:设置reset的列表, 已经包含了对最后一天的预留
-        T = self.num_days-outer_window-config.min_trade_days-1
-        self.train_start = [i + self.outer_window for i in range(T)]
+        # 最后一个合法的起点：还要保证后面至少还能走完 min_trade_days
+        last_train_start = self.end_pos - config.min_trade_days - 1
+        self.train_start = list(range(self.start_pos, last_train_start + 1))
         self.outer_horizon = config.outer_horizon
 
         #SSM相关参数
@@ -221,6 +223,7 @@ class Hier_Env(gym.Env):
         # ===== 5. 与真实收益率混合（仍然保持 Tensor） =====
         if mix_with_real:
             lam = float(max(0.0, min(1.0, self.gmm_mix_lambda)))
+            # lam = np.random.uniform(0.0, 1.0)
             r_real = self.ratio[:, day_idx]  # [N] Tensor，已在 GPU
             r_mix = lam * r_gmm + (1.0 - lam) * r_real
             return r_mix
@@ -240,6 +243,7 @@ class Hier_Env(gym.Env):
 
     # 对于单个时间步的特征来说，需要对特征利用过去的数值窗口做归一化
     # 现将归一化的标准用outer_state的统计量进行表示
+
     # TODO:先做外层归一化，再做内层归一化
     def get_inner_state(self, t=None):
         if t is None:

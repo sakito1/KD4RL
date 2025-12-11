@@ -307,7 +307,7 @@ def GMM_pipeline(KD_path: str):
         "hidden_dim":    [32],
         "asset_emb_dim": [4, 8, 16],
         "kappa_sticky":  [1.0, 2.0, 4.0],
-        "lambda_switch": [0.3, 1.0],
+        "lambda_switch": [0.3, 0,5],
     }
 
     run_ssm_gmm_pipeline(

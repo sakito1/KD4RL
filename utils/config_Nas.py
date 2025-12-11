@@ -1,8 +1,8 @@
 # base parameters (do not modify)
-train_start_date = "2000-04-07"
-train_end_date = "2016-12-30"
-valid_start_date = "2017-01-03"
-valid_end_date = "2019-12-31"
+train_start_date = "2005-01-04"
+train_end_date = "2019-12-31"
+valid_start_date = "2000-04-07"
+valid_end_date = "2004-12-31"
 test_start_date = "2020-01-02"
 test_end_date = "2025-10-03"
 
@@ -16,7 +16,7 @@ days = 720 # 用于平滑每天的reward，用来防止reward波动过大
 inner_batch_size = 1000 # 每次抽取的batch大小
 outer_batch_size = 480
 train_episodes = 5 # 训练的episode
-inner_train_episodes = 2 # 训练的episode
+inner_train_episodes = 5 # 训练的episode
 test_episodes = 1 # 测试的episode
 embed_dim = 32 #
 lr = 1e-3 # 特征提取网络学习率

@@ -12,8 +12,6 @@ if __name__ == '__main__':
     logger = create_logger(cun_path)
     # baseline(cun_path,logger) # 在线模型
     # Alpha_stock(cun_path, logger) # alphastock
-    # Hier_RL(cun_path, logger)
-    # InnerRL(cun_path, logger)
     # SSM model训练
     # GMM_pipeline(cun_path)
     # Outer_rl_seg(cun_path,logger) # 外层训练代码

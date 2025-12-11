@@ -631,16 +631,16 @@ class OuterTraining:
 
 def Outer_rl_seg(cun_path,logger):
     rl_trading = OuterTraining(cun_path, logger)
-    rl_trading.train_outer_only(
-        num_epochs=15,
-        batch_size=48,  # None -> 用 config.outer_batch_size
-        mdd_thresh=0.05,
-        max_hold=60,
-        save_every=1,
-        save_dir=os.path.join(cun_path,"./runs_outer_seg"),
-    )
+    # rl_trading.train_outer_only(
+    #     num_epochs=15,
+    #     batch_size=48,  # None -> 用 config.outer_batch_size
+    #     mdd_thresh=0.05,
+    #     max_hold=60,
+    #     save_every=1,
+    #     save_dir=os.path.join(cun_path,"./runs_outer_seg"),
+    # )
     rl_trading.backtest_outer_like_hier_test(
-        model_path=os.path.join(cun_path,"./runs_outer_seg", "outer_only_best_val.pth"),
+        model_path=os.path.join(cun_path,"./runs_outer_seg", "outer_only_epoch4.pth"),
         mdd_thresh=0.05,
         max_hold=60,
         save_dir=os.path.join(cun_path,"./runs_outer_seg")

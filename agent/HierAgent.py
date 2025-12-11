@@ -82,11 +82,11 @@ class HierAgent:
     # def _build_inner_critic(self):
     #     return inner_Critic(**self.inner_critic_params)
 
-    def select_outer_action(self, outer_state, ssm_input):
+    def select_outer_action(self, outer_state, ssm_input, inner_train = False):
         with torch.no_grad():
             outer_state_tensor = outer_state.unsqueeze(0)
             ssm_input = ssm_input.unsqueeze(0)
-            action = self.outer_actor(outer_state_tensor,ssm_input)
+            action = self.outer_actor(outer_state_tensor,ssm_input, inner_train)
             action = action.squeeze(0)
         return action
 
