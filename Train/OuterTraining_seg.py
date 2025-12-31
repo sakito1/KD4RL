@@ -181,8 +181,10 @@ class OuterTraining:
         else:
             sharpe_bh = torch.stack(bh_seg_sharpes, dim=0).mean()
 
-        sharpe_excess = sharpe_rl - sharpe_bh
-        return sharpe_excess.squeeze()
+        # sharpe_excess = sharpe_rl - sharpe_bh
+        #
+        # return sharpe_excess.squeeze()
+        return sharpe_rl.squeeze()
 
     def _eval_outer_on_env(
             self,
@@ -249,7 +251,7 @@ class OuterTraining:
                     outer_state_next_b = outer_state_next.unsqueeze(0).to(self.device)
                     outer_ssm_hidden_next_b = outer_ssm_hidden_next.unsqueeze(0).to(self.device)
 
-                    w_new = agent.outer_actor(outer_state_next_b, outer_ssm_hidden_b).squeeze(0)
+                    w_new = agent.outer_actor(outer_state_next_b, outer_ssm_hidden_next_b).squeeze(0)
                     w_new = w_new / (w_new.sum() + 1e-12)
 
                     turnover = torch.sum(torch.abs(w_new - w_after))
@@ -637,11 +639,11 @@ def Outer_rl_seg(cun_path,logger):
     #     mdd_thresh=0.05,
     #     max_hold=60,
     #     save_every=1,
-    #     save_dir=os.path.join(cun_path,"./runs_outer_seg"),
+    #     save_dir=os.path.join(cun_path,"runs_outer_seg"),
     # )
     rl_trading.backtest_outer_like_hier_test(
-        model_path=os.path.join(cun_path,"./runs_outer_seg", "outer_only_epoch4.pth"),
+        model_path=os.path.join(cun_path,"runs_outer_seg", "outer_only_best_val.pth"),
         mdd_thresh=0.05,
         max_hold=60,
-        save_dir=os.path.join(cun_path,"./runs_outer_seg")
+        save_dir=os.path.join(cun_path,"runs_outer_seg")
     )

@@ -164,11 +164,11 @@ class CAAN(nn.Module):
 class OuterActor(nn.Module):
     """外层Actor：对30支股票打分，选择前10支并确定基础权重（SAC版本）"""
 
-    def __init__(self, hidden_dim1, hidden_dim2, in_features, trade_num):
+    def __init__(self, hidden_dim1, hidden_dim2, in_features, trade_num, ssm_dim=16):
         super(OuterActor, self).__init__()
         self.asset_lstm = AssetLSTMATTN(input_dim=in_features,
                                         hidden_dim_x=hidden_dim1,
-                                        hidden_dim_ssm = 32,
+                                        hidden_dim_ssm = 16,
                                         num_layers=2,
                                         dropout=0.2)
 
@@ -182,20 +182,28 @@ class OuterActor(nn.Module):
 
         # SAC: 输出分布的均值和对数标准差
         self.mean_layer = nn.Sequential(
-            nn.Linear(hidden_dim2 + 32, 32),
-            nn.ReLU(),
-            nn.Linear(32, 1),
-            nn.Tanh())
+            nn.Linear(hidden_dim2, 1),
+            nn.Sigmoid(),
+            )
+
+        self.gate = nn.Sequential(
+            nn.Linear(ssm_dim, 1),
+            nn.Sigmoid()
+        )
 
 
-    def forward(self, outer_input, outer_ssm_input, inner_train = False):
+    def forward(self, outer_input, outer_ssm_input, inner_train = False, gamma = 1):
         asset_features = self.asset_lstm(outer_input)  # [B, N, H1]
         # asset_features = torch.concat([asset_features, outer_ssm_input[:,:,-1,:].squeeze(2)], -1)
         # 使用CAAN或其他方式获取特征
         # 注意：这里的self.caan可能需要调整以输出适合生成均值和标准差的特征
         # 假设caan的输出是 [B, N, H2]
         processed_features = self.caan(asset_features)  # [B, N, H2]
-        scores = self.mean_layer(torch.concat([processed_features, outer_ssm_input[:,:,-1,:].squeeze(2)], -1)).squeeze(-1)  # [B, N]
+        ht = outer_ssm_input[:,:,-1,:]  # [B, N, H2]
+        gate = self.gate(ht).squeeze(-1)  # [B, N, 1]
+        scores = self.mean_layer(processed_features).squeeze(-1)  # [B, N]
+        # 用来做消融？
+        scores = scores * gate * 2
         if inner_train == True:
             # 只在训练且指定了噪声时加扰动
             eps = torch.randn_like(scores)

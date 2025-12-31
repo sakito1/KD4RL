@@ -1,10 +1,11 @@
 # base parameters (do not modify)
-train_start_date = "2005-01-04"
-train_end_date = "2019-12-31"
-valid_start_date = "2000-04-07"
-valid_end_date = "2004-12-31"
+train_start_date = "2000-04-07"
+train_end_date = "2017-12-28"
+# 验证集包含沪深300牛熊两年
+valid_start_date = "2018-01-02"
+valid_end_date = "2019-12-31"
 test_start_date = "2020-01-02"
-test_end_date = "2025-10-03"
+test_end_date = "2025-02-28"
 
 if_use_per = False
 if_norm = True
@@ -24,6 +25,8 @@ lr_actor = 3e-4 # actor学习率
 lr_critic = 3e-4 # critic学习率
 lr_alpha = 3e-4 # alpha学习率
 print_interval = 10
+
+
 
 # 关于交易的参数
 min_trade_days = 720 # 最小交易天数
@@ -64,6 +67,7 @@ anticor_window_size=90
 TRANSACTION_COST_RATE=5e-4
 
 
+
 # alphastock 参数
 alphastcok = dict(
     look_back = 240, # 观察窗口
@@ -93,7 +97,7 @@ HierAgent = dict(
             trade_num=10,  # 每次交易的股票数量
         ),
         inner_actor = dict(
-            num_pool=39,
+            num_pool=53,
             num_nodes=10,
             max_boundary=0.5,
             trade_num=2,  # 每次分别买卖的股票数量
@@ -112,15 +116,14 @@ HierAgent = dict(
     )
 ),
 )
-
 # 输入env的数据参数，包括数据来源，特征，投资组合股票
 dataset = dict(
     type = "PortfolioManagementDataset",
-    data_path="Dataset/Nas100数据/feature_ssm",
-    raw_path="Dataset/Nas100数据/raw",
-    data_SSM_path = 'Dataset/Nas100数据/feature_abk_abk',
+    data_path = 'Dataset/沪深数据/feature_ssm',
+    raw_path="Dataset/沪深数据/raw",
+    data_SSM_path = 'Dataset/沪深数据/feature_abk_abk',
     market_path="占位符",
-    stocks_path ="utils/NAS100_pool.txt",
+    stocks_path ="utils/SH_pool.txt",
     prices_name = ['open', 'high', 'low', 'close'],
     features_name = [
         'open',
@@ -226,7 +229,6 @@ dataset = dict(
         'sumd_20',
         'sumd_30',
         'sumd_60',
-
     ],
     temporals_name = [
         "weekday",

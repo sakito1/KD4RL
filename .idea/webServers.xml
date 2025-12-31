@@ -16,13 +16,6 @@
           </advancedOptions>
         </fileTransfer>
       </webServer>
-      <webServer id="3ce016b5-864d-41bb-8b3d-ef27b05d7cc9" name="3090-KD4RL">
-        <fileTransfer accessType="SFTP" host="10.134.10.34" port="22" sshConfigId="b5f27906-d905-4c27-ae8a-ff377ca98d7b" sshConfig="root@10.134.10.34:22 password">
-          <advancedOptions>
-            <advancedOptions dataProtectionLevel="Private" keepAliveTimeout="0" passiveMode="true" shareSSLContext="true" />
-          </advancedOptions>
-        </fileTransfer>
-      </webServer>
       <webServer id="6e427936-e3d6-451a-ae62-be2b582d931b" name="3090-跳板机">
         <fileTransfer accessType="SFTP" host="10.134.11.216" port="22222" sshConfigId="d2d5253f-f6b5-409b-b179-4db43e5494c8" sshConfig="root@10.134.11.216:22222 password">
           <advancedOptions>

@@ -244,9 +244,9 @@ def run_ssm_gmm_pipeline(
         # 默认搜索空间，你可以按需要调整
         hyperparam_grid = {
             "stride":        [8],
-            "hidden_dim":    [32],
-            "asset_emb_dim": [4, 8, 16],
-            "kappa_sticky":  [1.0, 2.0, 4.0],
+            "hidden_dim":    [16, 32],
+            "asset_emb_dim": [4, 8],
+            "kappa_sticky":  [1.0, 4.0],
             "lambda_switch": [0.3, 1.0],
         }
 
@@ -304,10 +304,10 @@ def GMM_pipeline(KD_path: str):
 
     hyperparam_grid = {
         "stride":        [8],
-        "hidden_dim":    [32],
-        "asset_emb_dim": [4, 8, 16],
-        "kappa_sticky":  [1.0, 2.0, 4.0],
-        "lambda_switch": [0.3, 0,5],
+        "hidden_dim":    [16],
+        "asset_emb_dim": [8],
+        "kappa_sticky":  [1.0, 4.0],
+        "lambda_switch": [0.1, 0.3],
     }
 
     run_ssm_gmm_pipeline(

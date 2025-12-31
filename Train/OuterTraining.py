@@ -39,6 +39,110 @@ class OuterTraining:
         sharpe = mean / std * torch.sqrt(torch.tensor(252.0, device=self.device))
         return sharpe
 
+    # def simulate_one_episode(
+    #         self,
+    #         env: Hier_Env,
+    #         agent: HierAgent,
+    #         start_day: int,
+    #         horizon: int,
+    #         mdd_thresh: float = 0.10,
+    #         max_hold: int = 60,
+    # ) -> torch.Tensor:
+    #     """
+    #     使用「整段 RL Sharpe」作为一个 episode 的目标（可反传）。
+    #     固定持有期：只按 max_hold 触发调仓（不减 BH Sharpe）。
+    #     """
+    #     device = self.device
+    #
+    #     # --------- ratio_all 统一为 torch，并放到 device ----------
+    #     ratio_all = env.ratio
+    #     if not torch.is_tensor(ratio_all):
+    #         ratio_all = torch.tensor(ratio_all, dtype=torch.float32, device=device)
+    #     else:
+    #         ratio_all = ratio_all.to(device=device, dtype=torch.float32)
+    #
+    #     tc = float(env.transaction_cost_pct)
+    #
+    #     assert start_day + horizon <= ratio_all.shape[1], "起点 + horizon 超出 ratio 序列长度"
+    #
+    #     # 初始净值（不需要梯度）
+    #     pv = torch.ones(1, device=device)
+    #     pv_peak = pv.clone()
+    #     hold_len = torch.zeros(1, dtype=torch.long, device=device)
+    #
+    #     # ====== RL 策略：整段 Sharpe 的在线统计（保梯度）======
+    #     sum_r = torch.zeros(1, device=device)
+    #     sum_r2 = torch.zeros(1, device=device)
+    #     n_steps = 0
+    #
+    #     # ===== 第一次 outer_action =====
+    #     day0 = start_day
+    #     outer_state, outer_ssm_hidden = env.get_outer_state(t=day0)
+    #
+    #     # 确保输入在 device
+    #     outer_state_b = outer_state.to(device=device, dtype=torch.float32).unsqueeze(0)
+    #     outer_ssm_hidden_b = outer_ssm_hidden.to(device=device, dtype=torch.float32).unsqueeze(0)
+    #
+    #     w_real = agent.outer_actor(outer_state_b, outer_ssm_hidden_b).squeeze(0)  # [N]
+    #
+    #     for step in range(horizon):
+    #         day_idx = start_day + step
+    #         r_t = ratio_all[:, day_idx]  # [N] 常数（无梯度）
+    #
+    #         # ---------- 1) 价格漂移 ----------
+    #         gross_factor = torch.sum(w_real * r_t)  # 标量，有梯度
+    #         w_after = w_real * r_t
+    #         w_after = w_after / (w_after.sum() + 1e-12)
+    #
+    #         pv_temp = pv * gross_factor.clamp_min(1e-8)
+    #         pv_peak = torch.maximum(pv_peak, pv_temp)
+    #         mdd = 1.0 - pv_temp / pv_peak  # 目前不触发，用于你未来扩展
+    #
+    #         hold_len = hold_len + 1
+    #
+    #         if step < horizon - 1:
+    #             # 固定持有期：仅按 max_hold 调仓
+    #             need_rebalance = (hold_len >= max_hold)
+    #         else:
+    #             need_rebalance = torch.tensor(False, device=device)
+    #
+    #         if bool(need_rebalance):
+    #             day_next = day_idx + 1
+    #             outer_state_next, outer_ssm_hidden_next = env.get_outer_state(t=day_next)
+    #
+    #             outer_state_next_b = outer_state_next.to(device=device, dtype=torch.float32).unsqueeze(0)
+    #             outer_ssm_hidden_next_b = outer_ssm_hidden_next.to(device=device, dtype=torch.float32).unsqueeze(0)
+    #
+    #             w_new = agent.outer_actor(outer_state_next_b, outer_ssm_hidden_next_b).squeeze(0)
+    #
+    #             turnover = torch.sum(torch.abs(w_new - w_after))
+    #             net_factor = gross_factor - tc * turnover
+    #             net_factor = net_factor.clamp_min(1e-6)
+    #
+    #             w_real = w_new
+    #             hold_len.zero_()
+    #         else:
+    #             net_factor = gross_factor.clamp_min(1e-6)
+    #             w_real = w_after
+    #
+    #         # --- 2) RL 日收益 & 在线统计 Sharpe ---
+    #         ret_t = net_factor - 1.0  # 标量，有梯度
+    #         sum_r = sum_r + ret_t
+    #         sum_r2 = sum_r2 + ret_t * ret_t
+    #         n_steps += 1
+    #
+    #         pv = pv * net_factor
+    #         pv_peak = torch.maximum(pv_peak, pv)
+    #
+    #     # ===== 结束，计算 RL Sharpe（有梯度）=====
+    #     denom = max(n_steps, 1)
+    #     mean = sum_r / denom
+    #     var = (sum_r2 / denom) - mean * mean
+    #     std = torch.sqrt(var.clamp_min(1e-8))
+    #     sharpe = mean / std * torch.sqrt(torch.tensor(252.0, device=device))
+    #
+    #     return sharpe.squeeze()
+
     def simulate_one_episode(
         self,
         env: Hier_Env,
@@ -274,13 +378,16 @@ class OuterTraining:
 
     # ===================== 训练主循环（outer only） =====================
     def train_outer_only(
-        self,
-        num_epochs: int = 2,
-        batch_size: int = None,
-        mdd_thresh: float = 0.10,
-        max_hold: int = 60,
-        save_every: int = 1,
-        save_dir: str = "./runs_outer_only",
+            self,
+            num_epochs: int = 2,
+            batch_size: int = None,
+            mdd_thresh: float = 0.10,
+            max_hold: int = 60,
+            save_every: int = 1,
+            save_dir: str = "./runs_outer_only",
+            # --------- Early Stopping ---------
+            early_stop_patience: int = 2,  # 连续多少个 epoch 没提升就停止
+            early_stop_warmup: int = 5,  # 前多少个 epoch 不早停（先跑热身）
     ):
         os.makedirs(save_dir, exist_ok=True)
 
@@ -315,7 +422,6 @@ class OuterTraining:
         # ---------- 创建 agent（只关心 outer 部分） ----------
         action_dim = env.action_dim
         agent = HierAgent(action_dim=action_dim, extractor_type="HierAgent")
-
         outer_optim = agent.outer_actor_optim
 
         if batch_size is None:
@@ -328,6 +434,9 @@ class OuterTraining:
         best_val_sharpe = -1e9
         best_val_epoch = -1
         best_val_model_path = None
+
+        # --------- EarlyStop 状态 ---------
+        no_improve_epochs = 0
 
         # 训练起点
         all_starts = list(env.train_start)
@@ -349,7 +458,6 @@ class OuterTraining:
                 batch_sharpes_scalar = []  # 日志用
                 batch_sharpes_tensor = []  # 反传用（保留梯度）
 
-                # 当前 batch 实际样本数（最后一包可能不满）
                 for _ in range(batch_size):
                     if sample_idx >= len(all_starts):
                         break
@@ -374,7 +482,7 @@ class OuterTraining:
                 cur_bs = len(batch_sharpes_tensor)
 
                 sharpe_tensor = torch.stack(batch_sharpes_tensor, dim=0)  # [cur_bs]
-                loss = -sharpe_tensor.mean()  # 最大化 Sharpe → 最小化其相反数
+                loss = -sharpe_tensor.mean()
                 loss.backward()
 
                 batch_mean_sharpe = sum(batch_sharpes_scalar) / cur_bs
@@ -423,8 +531,10 @@ class OuterTraining:
                 f"train_mean_sharpe={mean_epoch_sharpe:.4f} | val_sharpe={val_sharpe:.4f}"
             )
 
-            # ③ 记录并保存验证集最优模型
-            if val_sharpe > best_val_sharpe:
+            # ③ 记录并保存验证集最优模型 + Early Stopping
+            improved = val_sharpe > best_val_sharpe
+
+            if improved:
                 best_val_sharpe = val_sharpe
                 best_val_epoch = epoch
                 best_val_model_path = os.path.join(save_dir, "outer_only_best_val.pth")
@@ -434,6 +544,19 @@ class OuterTraining:
                     f"val_sharpe={best_val_sharpe:.4f}, "
                     f"已保存到 {best_val_model_path}"
                 )
+                no_improve_epochs = 0
+            else:
+                if epoch >= early_stop_warmup:
+                    no_improve_epochs += 1
+                    self.logger.info(
+                        f"no_improve_epochs={no_improve_epochs}/{early_stop_patience}"
+                    )
+                    if no_improve_epochs >= early_stop_patience:
+                        self.logger.info(
+                            f"[EarlyStop] 触发早停：当前epoch={epoch}, "
+                            f"best_epoch={best_val_epoch}, best_val_sharpe={best_val_sharpe:.4f}"
+                        )
+                        break
 
         self.logger.info(
             f"[Train Finished] best_val_epoch={best_val_epoch}, "
@@ -630,18 +753,18 @@ def Outer_rl(cun_path,logger):
 
     save_dir = os.path.join(cun_path, "runs_outer_only")
 
-    # # ① 训练 + 验证集选模
-    # rl_trading.train_outer_only(
-    #     num_epochs=15,
-    #     batch_size=48,  # None -> 用 config.outer_batch_size
-    #     mdd_thresh=0.05,
-    #     max_hold=60,
-    #     save_every=1,
-    #     save_dir=save_dir,
-    # )
+    # ① 训练 + 验证集选模
+    rl_trading.train_outer_only(
+        num_epochs=15,
+        batch_size=48,  # None -> 用 config.outer_batch_size
+        mdd_thresh=0.05,
+        max_hold=60,
+        save_every=1,
+        save_dir=save_dir,
+    )
 
     # ② 使用验证集最优模型，在测试集上回测
-    best_model_path = os.path.join(save_dir, "outer_only_epoch9.pth")
+    best_model_path = os.path.join(save_dir, "outer_only_best_val.pth")
     rl_trading.backtest_outer_like_hier_test(
         model_path=best_model_path,
         mdd_thresh=0.05,

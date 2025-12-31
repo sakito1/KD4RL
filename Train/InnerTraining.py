@@ -568,41 +568,41 @@ class InnerTraining:
             sub_dir="test",
         )
 
-        # train_env = self.create_env(
-        #     mode='train',
-        #     start_date=config.train_start_date,
-        #     end_date=config.train_end_date,
-        #     sub_dir="train",
-        # )
-        # val_env = self.create_env(
-        #     mode='test',
-        #     start_date=config.valid_start_date,
-        #     end_date=config.valid_end_date,
-        #     sub_dir="val",
-        # )
-        # # ===== 1. 训练 Inner（加载 OuterTraining 的网络权重） =====
-        # self.args.mode = 'train'
-        # self.env = train_env
-        # action_dim = self.env.action_dim
-        # self.agent = self.create_agent(
-        #     action_dim=action_dim,
-        #     agent_type=self.args.agent_type,
-        #     feature_extractor=self.args.feature_extractor
-        # )
-        #
-        # # 如果外层模型路径未显式给出，则使用 OuterTraining 里保存的验证集最优模型
-        # if outer_model_path is None:
-        #     default_outer_dir = os.path.join(self.cun_path, "runs_outer_only")
-        #     default_outer_ckpt = "outer_only_best_val.pth"
-        #     outer_model_path = os.path.join(default_outer_dir, default_outer_ckpt)
-        #
-        # self.logger.info(f"[InnerTraining] 使用外层模型路径: {outer_model_path}")
-        # if not os.path.exists(outer_model_path):
-        #     self.logger.error(f"[InnerTraining] 找不到外层模型文件: {outer_model_path}，终止 Inner 训练。")
-        #     return
-        # else:
-        #     # 调用内层训练逻辑（内部会 load_outer_models 并冻结 outer）
-        #     self.run_train(outer_model_path, train_env, val_env)
+        train_env = self.create_env(
+            mode='train',
+            start_date=config.train_start_date,
+            end_date=config.train_end_date,
+            sub_dir="train",
+        )
+        val_env = self.create_env(
+            mode='test',
+            start_date=config.valid_start_date,
+            end_date=config.valid_end_date,
+            sub_dir="val",
+        )
+        # ===== 1. 训练 Inner（加载 OuterTraining 的网络权重） =====
+        self.args.mode = 'train'
+        self.env = train_env
+        action_dim = self.env.action_dim
+        self.agent = self.create_agent(
+            action_dim=action_dim,
+            agent_type=self.args.agent_type,
+            feature_extractor=self.args.feature_extractor
+        )
+
+        # 如果外层模型路径未显式给出，则使用 OuterTraining 里保存的验证集最优模型
+        if outer_model_path is None:
+            default_outer_dir = os.path.join(self.cun_path, "runs_outer_only")
+            default_outer_ckpt = "outer_only_best_val.pth"
+            outer_model_path = os.path.join(default_outer_dir, default_outer_ckpt)
+
+        self.logger.info(f"[InnerTraining] 使用外层模型路径: {outer_model_path}")
+        if not os.path.exists(outer_model_path):
+            self.logger.error(f"[InnerTraining] 找不到外层模型文件: {outer_model_path}，终止 Inner 训练。")
+            return
+        else:
+            # 调用内层训练逻辑（内部会 load_outer_models 并冻结 outer）
+            self.run_train(outer_model_path, train_env, val_env)
 
         # ===== 2. 使用验证集最优 Inner 模型在测试集回测 =====
         self.args.mode = 'test'
@@ -614,7 +614,7 @@ class InnerTraining:
             feature_extractor=self.args.feature_extractor
         )
 
-        inner_ckpt = os.path.join(self.dir_path, 'inner_retrained_model-0.pth')
+        inner_ckpt = os.path.join(self.dir_path, 'inner_only_best_val.pth')
         if os.path.exists(inner_ckpt):
             self.agent.load_model(inner_ckpt, training=False)
             self.logger.info(f"[InnerTraining] 成功加载验证集最优 Inner 模型进行测试: {inner_ckpt}")
@@ -630,6 +630,6 @@ def Inner_RL(cun_path, logger):
     默认使用 OuterTraining 在验证集上选出的最优 outer 模型：
         {cun_path}/runs_outer_only/outer_only_best_val.pth
     """
-    outer_ckpt = os.path.join(cun_path, "runs_outer_only", "outer_only_epoch6.pth")
+    outer_ckpt = os.path.join(cun_path, "runs_outer_only", "outer_only_best_val.pth")
     rl_trading = InnerTraining(cun_path, logger)
     rl_trading.run(outer_ckpt)

@@ -1,8 +1,9 @@
 # base parameters (do not modify)
-train_start_date = "2005-01-04"
-train_end_date = "2019-12-31"
-valid_start_date = "2000-04-07"
-valid_end_date = "2004-12-31"
+train_start_date = "2000-04-07"
+train_end_date = "2017-12-28"
+# 验证集包含沪深300牛熊两年
+valid_start_date = "2018-01-02"
+valid_end_date = "2019-12-31"
 test_start_date = "2020-01-02"
 test_end_date = "2025-02-28"
 

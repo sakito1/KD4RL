@@ -226,20 +226,20 @@ class alphastock_main:
         return sharpe
 
     def test(self):
-        # # ======== 训练结束：加载最优模型，在测试集回测 ========
-        # if self.best_epoch >= 0:
-        #     best_path = os.path.join(self.cun_file, 'best_model.pth')
-        #     self.logger.info(f"训练结束，加载验证集最优模型（epoch={self.best_epoch}）进行测试: {best_path}")
-        #     self.model.load_state_dict(torch.load(best_path, map_location=self.device))
-        # else:
-        #     # 没有验证集的情况：使用最后一个 epoch 的权重
-        #     last_path = os.path.join(self.cun_file, f'model_{self.num_epoch - 1}.pth')
-        #     self.logger.info(f"未使用验证集，加载最后一个 epoch 模型进行测试: {last_path}")
-        #     self.model.load_state_dict(torch.load(last_path, map_location=self.device))
-        # TODO: 单测
-        model_path = os.path.join(self.cun_file, f'model_3.pth')
-        self.logger.info(f"模型进行测试: {model_path}")
-        self.model.load_state_dict(torch.load(model_path, map_location=self.device))
+        # ======== 训练结束：加载最优模型，在测试集回测 ========
+        if self.best_epoch >= 0:
+            best_path = os.path.join(self.cun_file, 'best_model.pth')
+            self.logger.info(f"训练结束，加载验证集最优模型（epoch={self.best_epoch}）进行测试: {best_path}")
+            self.model.load_state_dict(torch.load(best_path, map_location=self.device))
+        else:
+            # 没有验证集的情况：使用最后一个 epoch 的权重
+            last_path = os.path.join(self.cun_file, f'model_{self.num_epoch - 1}.pth')
+            self.logger.info(f"未使用验证集，加载最后一个 epoch 模型进行测试: {last_path}")
+            self.model.load_state_dict(torch.load(last_path, map_location=self.device))
+        # # TODO: 单测
+        # model_path = os.path.join(self.cun_file, f'model_3.pth')
+        # self.logger.info(f"模型进行测试: {model_path}")
+        # self.model.load_state_dict(torch.load(model_path, map_location=self.device))
         self.model.eval()
         # self.test_step_list为测试的时间步开始列表
         test_input = self.generate_input(self.test_step_list).to(self.device)
@@ -549,5 +549,5 @@ class alphastock_main:
 # 原函数接口保持不变
 def Alpha_stock(cun_path, logger):
     rl_trading = alphastock_main(cun_path, logger)
-    # rl_trading.train()
+    rl_trading.train()
     rl_trading.test()
